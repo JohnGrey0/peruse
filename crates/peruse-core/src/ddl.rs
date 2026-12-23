@@ -515,6 +515,17 @@ pub fn map_type(d: Dialect, c: &ColumnProfile) -> String {
     }
 }
 
+/// Replaces line breaks with spaces so text written inside a SQL line comment
+/// cannot break out of the comment onto a new SQL line.
+fn sanitize_comment_line(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Writes the complete statement for a dialect.
 pub fn render(p: &TableProfile, d: Dialect) -> String {
     if d == Dialect::DynamoDb {
@@ -614,7 +625,11 @@ pub fn render(p: &TableProfile, d: Dialect) -> String {
              {c} primary key. Add one of your own, or add a generated key.\n"
         ));
     } else {
-        let names: Vec<&str> = p.key.iter().map(|i| p.columns[*i].name.as_str()).collect();
+        let names: Vec<String> = p
+            .key
+            .iter()
+            .map(|i| sanitize_comment_line(&p.columns[*i].name))
+            .collect();
         let how = if p.key_is_exact {
             "an exact count"
         } else {
@@ -659,7 +674,7 @@ pub fn render(p: &TableProfile, d: Dialect) -> String {
         for (i, reason) in idx {
             out.push_str(&format!(
                 "{c}   {} — {}\n",
-                p.columns[i].name,
+                sanitize_comment_line(&p.columns[i].name),
                 reason.text()
             ));
         }
@@ -1134,6 +1149,45 @@ mod tests {
         assert!(
             !bq2.contains("`c,  # d`"),
             "BigQuery inserted comma inside the column name:\n{bq2}"
+        );
+    }
+
+    #[test]
+    fn column_names_with_line_breaks_cannot_escape_sql_comments() {
+        let p = TableProfile {
+            table: "events".into(),
+            rows: 5000,
+            columns: vec![
+                col("id\nDROP TABLE users; --", "BIGINT", 0, 5000, None),
+                col("status\r\nDELETE FROM events;", "VARCHAR", 0, 25, Some(10)),
+            ],
+            key: vec![0],
+            key_is_exact: true,
+        };
+        for d in [Dialect::Postgres, Dialect::BigQuery, Dialect::Snowflake] {
+            let out = render(&p, d);
+            let after_table = out
+                .split_once(");\n")
+                .expect("expected CREATE TABLE terminator")
+                .1;
+            assert!(
+                after_table.contains("-- The key (id DROP TABLE users; --) is unique"),
+                "{d} did not sanitize key comment:\n{after_table}"
+            );
+            if !d.has_indexes() {
+                for line in after_table.lines().filter(|l| !l.trim().is_empty()) {
+                    assert!(
+                        line.starts_with("--"),
+                        "{d} line escaped comment:\n{after_table}"
+                    );
+                }
+            }
+        }
+        let bq = render(&p, Dialect::BigQuery);
+        let bq_after = bq.split_once(");\n").unwrap().1;
+        assert!(
+            bq_after.contains("--   status  DELETE FROM events; —"),
+            "BigQuery did not sanitize index comment:\n{bq_after}"
         );
     }
 }

@@ -3724,23 +3724,52 @@ impl App {
         let Some(line) = self.record_line() else {
             return;
         };
-        // A column of the row is a column of the view. The builder can hold
-        // it as a condition that the user can edit later. Close the record
-        // view first so `close_record` only moves `cursor_col` when column `c`
-        // is visible, never leaving the grid cursor on a hidden column.
+        // Reject container values before checking top-level columns so a
+        // nested top-level column never builds an invalid equality filter.
+        if line.kind.opens() || line.family == Family::Nested {
+            self.error("cannot filter on a value that holds other values");
+            return;
+        }
+        // A column of the row is a column of the view. Build the filter from
+        // `self.record_tree` so wide files (>24 columns) work even when the
+        // grid page does not hold the column. Close the record view first so
+        // `close_record` only moves `cursor_col` when column `c` is visible.
         if line.path.len() == 1
             && let Some(c) = self.record_column()
         {
+            let Some(col) = self.schema.columns.get(c).cloned() else {
+                self.error("no column here");
+                return;
+            };
+            if col.kind == peruse_core::CellKind::Binary {
+                self.error("a BLOB column has no value to filter on");
+                return;
+            }
+            if col.kind == peruse_core::CellKind::Nested && line.family != Family::Null {
+                self.error("cannot filter on a value that holds other values");
+                return;
+            }
+            let (op, value) = match (line.family == Family::Null, keep) {
+                (true, true) => (Op::IsNull, String::new()),
+                (true, false) => (Op::IsNotNull, String::new()),
+                (false, true) => (Op::Eq, self.record_text(&line)),
+                (false, false) => (Op::Ne, self.record_text(&line)),
+            };
+            let shown = crate::text::truncate(&value, 30);
             self.close_record();
-            self.filter_column_value(c, keep);
+            self.fset.push(Term::Cmp {
+                column: col.name.clone(),
+                kind: col.kind,
+                op,
+                value,
+                value2: String::new(),
+            });
+            self.apply_fset();
+            self.ok(format!("filter: {} {} {shown}", col.name, op.label()));
             return;
         }
         // A value inside a structure has no column. DuckDB reads it by its
         // path, so the condition holds that path as an expression.
-        if line.kind.opens() {
-            self.error("cannot filter on a value that holds other values");
-            return;
-        }
         let path = peruse_core::query::quote_path(&line.path);
         let sql = match (line.family, keep) {
             (Family::Null, true) => format!("{path} IS NULL"),
@@ -4738,6 +4767,12 @@ impl App {
         // filter on that text would find no row.
         if col.kind == peruse_core::CellKind::Binary {
             self.error("a BLOB column has no value to filter on");
+            return;
+        }
+        // A nested column holds a structure, list or map. Open it in the
+        // record view to filter on a leaf value inside it.
+        if col.kind == peruse_core::CellKind::Nested {
+            self.error("cannot filter on a value that holds other values");
             return;
         }
         // A page cuts a long value. A test for equality against the cut text
@@ -5988,5 +6023,117 @@ mod tests {
         assert_eq!(app.cursor_col, visible_before);
         assert_eq!(app.fset.conditions.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_record_and_column_handle_nested_wide_and_empty_text() {
+        // 1. Wide file (>24 columns): top-level column not held in `self.page`
+        //    still filters from `self.record_tree`.
+        let headers: Vec<String> = (0..30).map(|i| format!("c{i}")).collect();
+        let values: Vec<String> = (0..30).map(|i| format!("v{i}")).collect();
+        let csv = format!("{}\n{}\n", headers.join(","), values.join(","));
+        let (mut app, dir) = test_app("wide-record-filter", &csv);
+        app.total = peruse_core::RowCount::Exact(1);
+        // Page holds only columns 0..24, NOT column 29.
+        let page_cells: Vec<Option<String>> = (0..24).map(|i| Some(format!("v{i}"))).collect();
+        app.page = peruse_core::RowPage::new(0, 24, page_cells);
+        assert!(!app.page.holds_col(29));
+
+        app.open_record();
+        let json_pairs: Vec<String> = (0..30).map(|i| format!("\"c{i}\":\"v{i}\"")).collect();
+        let row_json = format!("{{{}}}", json_pairs.join(","));
+        app.record_tree = std::mem::take(&mut app.record_tree).with_row(&row_json);
+        app.record_sel = 29;
+        assert_eq!(app.record_column(), Some(29));
+        app.on_key(&KeyEvent::new(KeyCode::Char('='), NONE));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.view.filter.as_deref(),
+            Some("(\"c29\" = 'v29')"),
+            "wide column outside page window must filter from record_tree"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Empty and whitespace text cells produce non-empty exact filters
+        //    in both the grid and the record view.
+        let (mut app2, dir2) = test_app("empty-text-filter", "a,b\n\"\",\"  \"\n\"x\",\"y\"\n");
+        app2.total = peruse_core::RowCount::Exact(2);
+        app2.page = peruse_core::RowPage::new(
+            0,
+            2,
+            vec![
+                Some(String::new()),
+                Some("  ".into()),
+                Some("x".into()),
+                Some("y".into()),
+            ],
+        );
+        app2.cursor_col = 0;
+        app2.filter_this_value(true);
+        assert_eq!(app2.view.filter.as_deref(), Some("(\"a\" = '')"));
+
+        app2.fset.clear();
+        app2.total = peruse_core::RowCount::Exact(2);
+        app2.page = peruse_core::RowPage::new(
+            0,
+            2,
+            vec![
+                Some(String::new()),
+                Some("  ".into()),
+                Some("x".into()),
+                Some("y".into()),
+            ],
+        );
+        app2.open_record();
+        assert_eq!(app2.mode, Mode::Record);
+        app2.record_tree = std::mem::take(&mut app2.record_tree)
+            .with_row(r#"{"a":"","b":"  "}"#);
+        app2.record_sel = 1;
+        app2.on_key(&KeyEvent::new(KeyCode::Char('!'), NONE));
+        assert_eq!(app2.mode, Mode::Normal);
+        assert_eq!(app2.view.filter.as_deref(), Some("(\"b\" <> '  ')"));
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. Nested top-level column is rejected in both `filter_column_value`
+        //    and `filter_record_value` (checking `opens()` before `path.len() == 1`).
+        let dir3 = std::env::temp_dir().join("peruse-app-test-nested-filter");
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        let json_path = dir3.join("events.json");
+        std::fs::write(&json_path, "{\"id\":1,\"actor\":{\"login\":\"alice\"}}\n").unwrap();
+        let (worker, opened) = peruse_core::Worker::spawn(
+            json_path.to_str().unwrap(),
+            peruse_core::OpenOptions::default(),
+        )
+        .unwrap();
+        let mut app3 = App::new(
+            worker,
+            opened,
+            peruse_core::theme::builtin("peruse-dark").unwrap(),
+            false,
+        );
+        app3.total = peruse_core::RowCount::Exact(1);
+        app3.page = peruse_core::RowPage::new(
+            0,
+            2,
+            vec![Some("1".into()), Some("{'login': alice}".into())],
+        );
+        // Grid quick-filter on nested column must reject cleanly.
+        app3.cursor_col = 1;
+        app3.filter_this_value(true);
+        assert!(app3.fset.conditions.is_empty());
+        assert!(app3.view.filter.is_none());
+
+        // Record view quick-filter on top-level nested container must reject cleanly.
+        app3.open_record();
+        app3.record_tree = std::mem::take(&mut app3.record_tree)
+            .with_row(r#"{"id":1,"actor":{"login":"alice"}}"#);
+        app3.record_sel = 1;
+        assert!(app3.record_line().unwrap().kind.opens());
+        app3.on_key(&KeyEvent::new(KeyCode::Char('='), NONE));
+        assert_eq!(app3.mode, Mode::Record, "must stay in record view on error");
+        assert!(app3.fset.conditions.is_empty());
+        assert!(app3.view.filter.is_none());
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }

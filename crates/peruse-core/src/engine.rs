@@ -568,7 +568,7 @@ impl Engine {
     /// therefore gives an error here, and not at the first page request.
     pub fn open(input: &str, opts: &OpenOptions) -> Result<Engine> {
         // Declared before `conn` so `conn` drops first on early error returns.
-        let tmp = TempDirGuard::new();
+        let tmp = TempDirGuard::new()?;
         let conn = Connection::open_in_memory().context("starting DuckDB")?;
         configure(&conn, opts, tmp.path())?;
 
@@ -635,7 +635,7 @@ impl Engine {
         // attaches it and points the view `src` at one of its tables. Each
         // other part of Peruse then works with no change.
         if src.format == Format::DuckDb {
-            return Engine::open_database(conn, src, opts, tmp);
+            return Engine::open_database(tmp, conn, src, opts);
         }
 
         // The build of DuckDB inside Peruse holds the readers for Parquet,
@@ -764,11 +764,12 @@ impl Engine {
     /// anywhere else: the storage engine of DuckDB refuses each write to the
     /// file, so the promise does not rest on the guard over the words of a
     /// statement.
+    // `tmp` precedes `conn` so `conn` drops before `tmp` on early error returns.
     fn open_database(
+        tmp: TempDirGuard,
         conn: Connection,
         mut src: Source,
         opts: &OpenOptions,
-        tmp: TempDirGuard,
     ) -> Result<Engine> {
         attach_database(&conn, &src)?;
         // Layer B of the read-only promise. A `.duckdb` file can hold a view or
@@ -2394,12 +2395,15 @@ fn remove_marked_temp_dir(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
+/// Maximum attempts to create a unique engine temporary directory.
+const MAX_TEMP_DIR_ATTEMPTS: usize = 256;
+
 /// Owns the temporary directory of one engine and removes it when dropped.
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn new() -> Self {
-        Self(temp_dir_for_engine())
+    fn new() -> Result<Self> {
+        Ok(Self(temp_dir_for_engine()?))
     }
 
     fn path(&self) -> &Path {
@@ -2411,6 +2415,67 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         remove_marked_temp_dir(&self.0);
     }
+}
+
+/// Creates one new private directory, failing with `AlreadyExists` if any
+/// entry exists at `path`.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(path)
+    }
+}
+
+/// Exclusively creates a fresh temporary directory under `parent` and marks it
+/// with [`TEMP_MARKER`] using `create_new(true)`.
+fn create_temp_dir_under(
+    parent: &Path,
+    prefix: &str,
+    counter: &std::sync::atomic::AtomicU64,
+) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!("{prefix}{n}"));
+        match create_private_dir(&dir) {
+            Ok(()) => {
+                let marker = dir.join(TEMP_MARKER);
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&marker)
+                    .map_err(|e| {
+                        let _ = std::fs::remove_dir(&dir);
+                        anyhow::Error::new(e)
+                            .context(format!("creating temporary marker {}", marker.display()))
+                    })?;
+                if let Err(e) = f.write_all(b"peruse engine temporary directory\n") {
+                    drop(f);
+                    let _ = std::fs::remove_file(&marker);
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(e)
+                        .with_context(|| format!("writing temporary marker {}", marker.display()));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating temporary directory {}", dir.display()));
+            }
+        }
+    }
+    bail!(
+        "could not create a unique temporary directory under {}",
+        parent.display()
+    )
 }
 
 /// Gives a temporary directory that belongs to one engine only.
@@ -2428,39 +2493,53 @@ impl Drop for TempDirGuard {
 /// the engine closes leaves its directory, with each block in it. The first
 /// engine of each process therefore removes each marked directory of a process
 /// that is not alive. Refer to [`remove_dirs_of_ended_engines`].
-fn temp_dir_for_engine() -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
+fn temp_dir_for_engine() -> Result<PathBuf> {
+    use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     static CLEAN: std::sync::Once = std::sync::Once::new();
     let parent = crate::dirs::cache_dir()
         .map(|d| d.join("temp"))
         .unwrap_or_else(|| std::env::temp_dir().join("peruse"));
     if std::fs::symlink_metadata(&parent).is_err() {
-        // A parent that Peruse cannot make is not a reason to stop. DuckDB
-        // then gives its own message when a query needs the disk.
-        let _ = std::fs::create_dir_all(&parent);
+        let parent_ok = parent
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_none_or(|p| {
+                match std::fs::symlink_metadata(p) {
+                    Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            });
+        if parent_ok {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            let _ = b.create(&parent);
+        }
     }
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = if is_safe_temp_parent(&parent) {
+    let pid = std::process::id();
+    if is_safe_temp_parent(&parent) {
         CLEAN.call_once(|| {
-            remove_dirs_of_ended_engines(&parent, std::process::id(), process_alive);
+            remove_dirs_of_ended_engines(&parent, pid, process_alive);
         });
-        parent.join(format!("{}-{n}", std::process::id()))
+        create_temp_dir_under(&parent, &format!("{pid}-"), &NEXT)
     } else {
         // Untrusted parent (for example a link or a directory owned by another
         // user): never clean inside it and never create a subdirectory there.
-        std::env::temp_dir().join(format!("peruse-{}-{n}", std::process::id()))
-    };
-    if std::fs::symlink_metadata(&dir).is_err() {
-        let _ = std::fs::create_dir(&dir);
-    }
-    if crate::cache::is_real_dir(&dir) {
-        let marker = dir.join(TEMP_MARKER);
-        if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
-            let _ = std::fs::write(&marker, b"peruse engine temporary directory\n");
+        let fallback = std::env::temp_dir();
+        if !crate::cache::is_real_dir(&fallback) {
+            bail!(
+                "temporary directory {} is a link or not a directory",
+                fallback.display()
+            );
         }
+        create_temp_dir_under(&fallback, &format!("peruse-{pid}-"), &NEXT)
     }
-    dir
 }
 
 /// Removes each directory `<pid>-<n>` below `parent` that no live engine uses.
@@ -2556,7 +2635,7 @@ fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
 /// for each processor, which is what `--memory-limit` and `--threads` exist to
 /// stop.
 pub fn database_tables(path: &Path, opts: &OpenOptions) -> Result<Vec<DbTable>> {
-    let tmp = TempDirGuard::new();
+    let tmp = TempDirGuard::new()?;
     let conn = Connection::open_in_memory().context("starting DuckDB")?;
     configure(&conn, opts, tmp.path())?;
     lock_down(&conn, &[path.to_path_buf()], true, tmp.path())?;
@@ -4417,6 +4496,76 @@ mod tests {
 
         let _ = std::fs::remove_dir(&child_link).or_else(|_| std::fs::remove_file(&child_link));
         let _ = std::fs::remove_dir(&linked_parent).or_else(|_| std::fs::remove_file(&linked_parent));
+    }
+
+    #[test]
+    fn temp_dir_creation_skips_preexisting_entries_and_bounds_attempts() {
+        use std::sync::atomic::AtomicU64;
+
+        let d = tmpdir("temp-exclusive");
+        let parent = d.join("parent");
+        let outside = d.join("outside");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Slot 0: pre-existing unmarked directory.
+        let slot0 = parent.join("p-0");
+        std::fs::create_dir_all(&slot0).unwrap();
+        // Slot 1: pre-existing link/junction to `outside`.
+        let slot1 = parent.join("p-1");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&slot1)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "could not make junction");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &slot1).unwrap();
+        }
+        // Slot 2: pre-existing regular file.
+        let slot2 = parent.join("p-2");
+        std::fs::write(&slot2, "occupant").unwrap();
+
+        let counter = AtomicU64::new(0);
+        let created = create_temp_dir_under(&parent, "p-", &counter).unwrap();
+        assert_eq!(created, parent.join("p-3"));
+        assert!(created.join(TEMP_MARKER).is_file());
+        assert!(!slot0.join(TEMP_MARKER).exists(), "adopted unmarked dir");
+        assert!(!outside.join(TEMP_MARKER).exists(), "wrote through link");
+        assert_eq!(std::fs::read_to_string(&slot2).unwrap(), "occupant");
+
+        // Bounded attempts fail cleanly when every candidate slot is taken.
+        let full = d.join("full");
+        std::fs::create_dir_all(&full).unwrap();
+        for i in 0..MAX_TEMP_DIR_ATTEMPTS {
+            std::fs::create_dir(full.join(format!("x-{i}"))).unwrap();
+        }
+        let c2 = AtomicU64::new(0);
+        assert!(create_temp_dir_under(&full, "x-", &c2).is_err());
+
+        let _ = std::fs::remove_dir(&slot1).or_else(|_| std::fs::remove_file(&slot1));
+    }
+
+    #[test]
+    fn open_database_error_cleans_up_after_dropping_connection() {
+        let d = tmpdir("db-err-drop");
+        let db = d.join("shop.duckdb");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("CREATE TABLE orders (id INT); INSERT INTO orders VALUES (1);")
+                .unwrap();
+        }
+        let opts = OpenOptions {
+            table: Some("no_such_table".into()),
+            ..Default::default()
+        };
+        let err = Engine::open(db.to_str().unwrap(), &opts);
+        assert!(err.is_err(), "missing table must fail cleanly");
     }
 
     #[test]

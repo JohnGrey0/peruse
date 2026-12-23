@@ -423,7 +423,7 @@ impl CopyJob {
             state.file = m.rec.rel.clone();
             let part = tmp.join(format!("{n}.{}.part", std::process::id()));
             let dest = data.join(&m.rec.rel);
-            copy_one(m, &part, &dest, &mut state, progress, cancel)?;
+            copy_one(m, &part, &data, &dest, &mut state, progress, cancel)?;
         }
 
         // A file that the source no longer holds must not stay. A glob over
@@ -473,10 +473,42 @@ fn open_source(path: &Path) -> std::io::Result<File> {
     o.open(path)
 }
 
+/// Creates each subdirectory below `data` for `rel` one component at a time.
+///
+/// The function rejects symbolic links, junctions and non-normal path parts.
+fn ensure_real_subdirs(data: &Path, rel: &str, origin: &str) -> Result<(), CopyError> {
+    if !is_real_dir(data) {
+        return Err(link_dir_error(data, origin));
+    }
+    let Some(parent) = Path::new(rel).parent() else {
+        return Ok(());
+    };
+    let mut cur = data.to_path_buf();
+    for comp in parent.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(link_dir_error(&cur, origin));
+        };
+        cur.push(seg);
+        if !not_a_link_dir(&cur) {
+            return Err(link_dir_error(&cur, origin));
+        }
+        match fs::create_dir(&cur) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(local_error(&cur, e)),
+        }
+        if !is_real_dir(&cur) {
+            return Err(link_dir_error(&cur, origin));
+        }
+    }
+    Ok(())
+}
+
 /// Copies one file to a temporary name, tests it, and gives it its name.
 fn copy_one(
     m: &Member,
     part: &Path,
+    data: &Path,
     dest: &Path,
     state: &mut Progress,
     progress: &mut dyn FnMut(&Progress),
@@ -485,7 +517,11 @@ fn copy_one(
     let remote = &m.remote;
     let mut src =
         open_source(remote).map_err(|e| CopyError::Failed(format!("{}: {e}", remote.display())))?;
-    let mut dst = File::create(part).map_err(|e| local_error(part, e))?;
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(part)
+        .map_err(|e| local_error(part, e))?;
     let fail = |e: CopyError| {
         let _ = fs::remove_file(part);
         e
@@ -534,8 +570,12 @@ fn copy_one(
             remote.display()
         ))));
     }
-    if let Some(dir) = dest.parent() {
-        fs::create_dir_all(dir).map_err(|e| fail(local_error(dir, e)))?;
+    ensure_real_subdirs(data, &m.rec.rel, &remote.to_string_lossy()).map_err(&fail)?;
+    if fs::symlink_metadata(dest).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(fail(CopyError::Failed(format!(
+            "cannot write the local copy to {}: the target is a link. Peruse reads it in place.",
+            dest.display()
+        ))));
     }
     if let Err(e) = fs::rename(part, dest) {
         let _ = fs::remove_file(part);
@@ -543,7 +583,7 @@ fn copy_one(
         // the new name. That copy is as good as this one only when it has the
         // size and the time of this version of the source. A size alone is
         // not enough: a source that changed can keep its size.
-        if stat(dest) != Some((m.rec.size, m.rec.mtime_ns)) {
+        if stat_no_follow(dest) != Some((m.rec.size, m.rec.mtime_ns)) {
             return Err(CopyError::Failed(format!(
                 "another Peruse reads an older copy of {} now ({e}). Peruse reads it in place.",
                 remote.display()
@@ -651,9 +691,7 @@ fn remove_others(base: &Path, dir: &Path, keep: &[&str]) -> bool {
     all
 }
 
-/// Gives the size and the time of the last change of a file.
-fn stat(path: &Path) -> Option<(u64, i64)> {
-    let m = fs::metadata(path).ok()?;
+fn metadata_stat(m: &fs::Metadata) -> Option<(u64, i64)> {
     if !m.is_file() {
         return None;
     }
@@ -663,6 +701,50 @@ fn stat(path: &Path) -> Option<(u64, i64)> {
         Err(e) => -i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX),
     };
     Some((m.len(), ns))
+}
+
+/// Gives the size and the time of the last change of a file.
+fn stat(path: &Path) -> Option<(u64, i64)> {
+    metadata_stat(&fs::metadata(path).ok()?)
+}
+
+/// Gives the size and the time of the last change of a regular non-symlink
+/// file.
+fn stat_no_follow(path: &Path) -> Option<(u64, i64)> {
+    let m = fs::symlink_metadata(path).ok()?;
+    if m.file_type().is_symlink() {
+        return None;
+    }
+    metadata_stat(&m)
+}
+
+/// Returns the byte length of `data/<rel>` only when each parent directory
+/// below `data` is a real directory and the target is a regular non-symlink
+/// file.
+fn cached_file_size(data: &Path, rel: &str) -> Option<u64> {
+    if !is_real_dir(data) {
+        return None;
+    }
+    let mut cur = data.to_path_buf();
+    let mut comps = Path::new(rel).components().peekable();
+    while let Some(comp) = comps.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        if comps.peek().is_some() {
+            if !is_real_dir(&cur) {
+                return None;
+            }
+        } else {
+            let meta = fs::symlink_metadata(&cur).ok()?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return None;
+            }
+            return Some(meta.len());
+        }
+    }
+    None
 }
 
 fn now_secs() -> u64 {
@@ -885,7 +967,14 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
     let key = key_of(&t.identity);
     let entry = root.join(&key);
     let data = entry.join(DATA);
-    if !not_a_link_dir(&root) || !not_a_link_dir(&entry) || !not_a_link_dir(&data) {
+    let root_parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    if root_parent.is_some_and(|p| !not_a_link_dir(p))
+        || !not_a_link_dir(&root)
+        || !not_a_link_dir(&entry)
+        || !not_a_link_dir(&data)
+    {
         return Plan::InPlace(Some(format!(
             "cannot write the local copy to {}: the cache directory is a link or not a directory. \
              Peruse reads {input} in place.",
@@ -898,7 +987,11 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
             data.display()
         )));
     }
-    if !is_real_dir(&root) || !is_real_dir(&entry) || !is_real_dir(&data) {
+    if root_parent.is_some_and(|p| !is_real_dir(p))
+        || !is_real_dir(&root)
+        || !is_real_dir(&entry)
+        || !is_real_dir(&data)
+    {
         return Plan::InPlace(Some(format!(
             "cannot write the local copy to {}: the cache directory is a link or not a directory. \
              Peruse reads {input} in place.",
@@ -911,14 +1004,32 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
     // version of Peruse gets the marker here, the first time this version uses
     // it. Refer to [`MARKER`] and [`remove_entry`].
     let marker = entry.join(MARKER);
-    if fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Plan::InPlace(Some(format!(
-            "cannot write the local copy to {}: the cache marker is a link. \
-             Peruse reads {input} in place.",
-            marker.display()
-        )));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(mut f) => {
+            let _ = f.write_all(b"peruse local copy cache entry\n");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&marker)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            {
+                return Plan::InPlace(Some(format!(
+                    "cannot write the local copy to {}: the cache marker is a link or not a file. \
+                     Peruse reads {input} in place.",
+                    marker.display()
+                )));
+            }
+        }
+        Err(e) => {
+            return Plan::InPlace(Some(format!(
+                "cannot write the local copy to {}: {e}. Peruse reads {input} in place.",
+                marker.display()
+            )));
+        }
     }
-    let _ = fs::write(&marker, b"peruse local copy cache entry\n");
     let local_input = if t.is_glob {
         let d = source::tidy_path(&data);
         // A directory name with a wildcard character would change the glob.
@@ -948,7 +1059,7 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
         .enumerate()
         .filter(|(_, m)| {
             let recorded = manifest.files.contains(&m.rec);
-            let on_disk = fs::metadata(data.join(&m.rec.rel)).map(|d| d.len()).ok();
+            let on_disk = cached_file_size(&data, &m.rec.rel);
             !(recorded && on_disk == Some(m.rec.size))
         })
         .map(|(i, _)| i)
@@ -976,17 +1087,41 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
 }
 
 fn read_manifest(entry: &Path) -> Option<Manifest> {
-    let text = fs::read_to_string(entry.join(MANIFEST)).ok()?;
+    let path = entry.join(MANIFEST);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
     toml::from_str(&text).ok()
 }
 
 /// Writes the manifest to a temporary name first, so that a reader never
 /// sees half of it.
 fn write_manifest(entry: &Path, m: &Manifest) -> std::io::Result<()> {
+    if !is_real_dir(entry) {
+        return Err(std::io::Error::other(
+            "cache entry is a link or not a directory",
+        ));
+    }
     let text = toml::to_string(m).map_err(std::io::Error::other)?;
     let part = entry.join(format!("{MANIFEST}.{}.part", std::process::id()));
-    fs::write(&part, text)?;
-    fs::rename(&part, entry.join(MANIFEST)).inspect_err(|_| {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)?;
+    if let Err(e) = f.write_all(text.as_bytes()) {
+        drop(f);
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
+    drop(f);
+    let target = entry.join(MANIFEST);
+    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        let _ = fs::remove_file(&part);
+        return Err(std::io::Error::other("manifest target is a link"));
+    }
+    fs::rename(&part, target).inspect_err(|_| {
         let _ = fs::remove_file(&part);
     })
 }
@@ -1095,7 +1230,7 @@ fn evict(root: &Path, keep: &str, need: u64, cap: u64, probe: &dyn Probe) {
 /// session copies the file again and does not read a copy that is not
 /// complete.
 fn remove_entry(root: &Path, dir: &Path) -> bool {
-    if in_use(dir) || !is_peruse_entry(root, dir) {
+    if !is_peruse_entry(root, dir) || in_use(dir) {
         return false;
     }
     let _ = fs::remove_file(dir.join(MANIFEST));
@@ -1157,11 +1292,30 @@ pub(crate) fn remove_tree_no_follow(dir: &Path) -> bool {
 
 /// Gives `true` when a Peruse holds a lease on the entry.
 fn in_use(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
     let Ok(list) = fs::read_dir(dir) else {
         return false;
     };
-    list.flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with(LEASE) && Lease::is_held(&e.path()))
+    list.flatten().any(|e| {
+        let name = e.file_name();
+        let valid_pid = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(LEASE))
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_digit())
+                    && suffix.parse::<u32>().is_ok()
+            });
+        if !valid_pid {
+            return false;
+        }
+        let p = e.path();
+        let is_regular =
+            fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+        is_regular && Lease::is_held(&p)
+    })
 }
 
 /// What [`clear`] did.
@@ -1218,7 +1372,15 @@ struct Lease {
 
 impl Lease {
     fn take(entry: &Path) -> Option<Lease> {
+        if !is_real_dir(entry) {
+            return None;
+        }
         let path = entry.join(format!("{LEASE}{}", std::process::id()));
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+        {
+            return None;
+        }
         let mut o = fs::OpenOptions::new();
         o.write(true).create(true).truncate(true);
         #[cfg(windows)]
@@ -1226,6 +1388,11 @@ impl Lease {
             use std::os::windows::fs::OpenOptionsExt;
             // FILE_SHARE_READ, and no FILE_SHARE_DELETE.
             o.share_mode(1);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW);
         }
         let file = o.open(&path).ok()?;
         #[cfg(unix)]
@@ -1254,10 +1421,21 @@ impl Lease {
         }
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::io::AsRawFd;
-            let Ok(f) = File::open(path) else {
+            let Ok(f) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+            else {
                 return false;
             };
+            let Ok(meta) = f.metadata() else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
             // SAFETY: the descriptor belongs to `f`, which is open here.
             let free = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
             if free {
@@ -2084,6 +2262,171 @@ mod tests {
         let _ = fs::remove_dir(&linked_tmp).or_else(|_| fs::remove_file(&linked_tmp));
         let _ = fs::remove_dir(&linked_root).or_else(|_| fs::remove_file(&linked_root));
         let _ = fs::remove_dir(&linked_job_tmp).or_else(|_| fs::remove_file(&linked_job_tmp));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_entry_checks_marker_before_in_use_and_in_use_validates_leases() {
+        let (base, _, cache) = setup("loop2-lease-order");
+        fs::create_dir_all(&cache).unwrap();
+
+        // 1. An unmarked directory with a `lease-<pid>` file must not be
+        //    probed by `in_use` (which would unlink stale leases on Windows).
+        let unmarked = cache.join("unmarked");
+        fs::create_dir_all(&unmarked).unwrap();
+        let untouched_lease = unmarked.join("lease-999999");
+        fs::write(&untouched_lease, "keep").unwrap();
+        assert!(!remove_entry(&cache, &unmarked));
+        assert!(
+            untouched_lease.is_file(),
+            "remove_entry probed in_use on an unmarked directory"
+        );
+
+        // 2. A real marked entry with non-numeric `lease-*` names or a
+        //    directory named `lease-<pid>` must not be treated as a lease or
+        //    unlinked by `in_use`.
+        let entry = cache.join("marked");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join(MARKER), "marker").unwrap();
+        let bad_name = entry.join("lease-notapid");
+        let signed_name = entry.join("lease-+42");
+        let dir_lease = entry.join("lease-12345");
+        fs::write(&bad_name, "keep").unwrap();
+        fs::write(&signed_name, "keep").unwrap();
+        fs::create_dir_all(&dir_lease).unwrap();
+        assert!(!in_use(&entry));
+        assert!(bad_name.is_file(), "in_use touched non-numeric lease file");
+        assert!(signed_name.is_file(), "in_use touched signed lease file");
+        assert!(dir_lease.is_dir(), "in_use touched directory named lease-<pid>");
+
+        // 3. `in_use` returns false on a linked directory without probing it.
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_lease = outside.join("lease-888888");
+        fs::write(&outside_lease, "keep").unwrap();
+        let linked_dir = cache.join("linked-entry");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&linked_dir)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "could not make junction");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &linked_dir).unwrap();
+        }
+        assert!(!in_use(&linked_dir));
+        assert!(outside_lease.is_file(), "in_use probed through linked dir");
+
+        let _ = fs::remove_dir(&linked_dir).or_else(|_| fs::remove_file(&linked_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_paths_reject_linked_parent_subdirs_part_files_and_cache_hits() {
+        let (base, share, _) = setup("loop2-cache-links");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let make_dir_link = |link: &Path, target: &Path| {
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "could not make junction");
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }
+        };
+
+        let f = share.join("sales.csv");
+        fs::write(&f, "id\n1\n").unwrap();
+        let probe = Fake::new(&share);
+
+        // 1. `plan` rejects a symlink/junction `root.parent()` before creating dirs.
+        let linked_parent = base.join("linked-parent");
+        make_dir_link(&linked_parent, &outside);
+        let root_under_link = linked_parent.join("copies");
+        let p = plan(f.to_str().unwrap(), &settings(&root_under_link), &probe);
+        assert!(
+            matches!(p, Plan::InPlace(Some(_))),
+            "plan must reject linked root.parent(): {p:?}"
+        );
+        assert!(
+            !outside.join("copies").exists(),
+            "plan created directories through linked root.parent()"
+        );
+
+        // 2. `copy_one` rejects a pre-existing `.part` file via `create_new(true)`.
+        let cache = base.join("cache");
+        let job = expect_copy(plan(f.to_str().unwrap(), &settings(&cache), &probe));
+        let tmp_dir = job.entry.join(TMP);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let pre_part = tmp_dir.join(format!("0.{}.part", std::process::id()));
+        fs::write(&pre_part, "existing").unwrap();
+        let res = job.run(&mut |_| {}, &AtomicBool::new(false), &probe);
+        assert!(matches!(res, Err(CopyError::Failed(_))), "{res:?}");
+        assert_eq!(
+            fs::read_to_string(&pre_part).unwrap(),
+            "existing",
+            "copy_one must not overwrite or delete a pre-existing part file"
+        );
+        fs::remove_file(&pre_part).unwrap();
+
+        // 3. `write_manifest` rejects a pre-existing manifest `.part` file.
+        let entry = cache.join("manifest-test");
+        fs::create_dir_all(&entry).unwrap();
+        let m_part = entry.join(format!("{MANIFEST}.{}.part", std::process::id()));
+        fs::write(&m_part, "existing-manifest-part").unwrap();
+        assert!(write_manifest(&entry, &Manifest::default()).is_err());
+        assert_eq!(
+            fs::read_to_string(&m_part).unwrap(),
+            "existing-manifest-part"
+        );
+
+        // 4. `Lease::take` rejects a non-regular entry (directory) at lease path
+        //    and rejects a linked entry directory.
+        let lease_dir_entry = cache.join("lease-test");
+        fs::create_dir_all(&lease_dir_entry).unwrap();
+        let bad_lease = lease_dir_entry.join(format!("{LEASE}{}", std::process::id()));
+        fs::create_dir_all(&bad_lease).unwrap();
+        assert!(Lease::take(&lease_dir_entry).is_none());
+        assert!(Lease::take(&linked_parent).is_none());
+
+        // 5. `ensure_real_subdirs` and `cached_file_size` reject a linked subdir
+        //    below `data`.
+        let sub_data = cache.join("sub-data");
+        fs::create_dir_all(&sub_data).unwrap();
+        fs::write(outside.join("part.csv"), "id\n1\n").unwrap();
+        let linked_sub = sub_data.join("year_2024");
+        make_dir_link(&linked_sub, &outside);
+        assert!(
+            ensure_real_subdirs(&sub_data, "year_2024/part.csv", "src").is_err(),
+            "ensure_real_subdirs must reject a linked subdirectory"
+        );
+        assert!(
+            cached_file_size(&sub_data, "year_2024/part.csv").is_none(),
+            "cached_file_size must reject a file inside a linked subdirectory"
+        );
+
+        // 6. Real subdirectory works cleanly for both `ensure_real_subdirs`
+        //    and `cached_file_size`.
+        assert!(ensure_real_subdirs(&sub_data, "year_2025/m_01/part.csv", "src").is_ok());
+        fs::write(sub_data.join("year_2025/m_01/part.csv"), "hello").unwrap();
+        assert_eq!(cached_file_size(&sub_data, "year_2025/m_01/part.csv"), Some(5));
+
+        let _ = fs::remove_dir(&linked_parent).or_else(|_| fs::remove_file(&linked_parent));
+        let _ = fs::remove_dir(&linked_sub).or_else(|_| fs::remove_file(&linked_sub));
         let _ = fs::remove_dir_all(&base);
     }
 }

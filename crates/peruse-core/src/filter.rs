@@ -193,7 +193,18 @@ impl Term {
     pub fn is_blank(&self) -> bool {
         match self {
             Term::Raw(s) => s.trim().is_empty(),
-            Term::Cmp { op, value, value2, .. } => {
+            Term::Cmp {
+                kind,
+                op,
+                value,
+                value2,
+                ..
+            } => {
+                // Exact text comparisons allow empty or whitespace values so
+                // the user can filter on `= ''` or `<> '   '`.
+                if *kind == CellKind::Text && matches!(op, Op::Eq | Op::Ne) {
+                    return false;
+                }
                 (op.needs_value() && value.trim().is_empty())
                     || (op.needs_second_value() && value2.trim().is_empty())
             }
@@ -361,13 +372,25 @@ impl FilterSet {
 /// in quotation marks, and DuckDB casts it to the type of the column. The
 /// quotation marks are the reason that a value cannot change the statement.
 fn literal(kind: CellKind, v: &str) -> String {
-    let t = v.trim();
     match kind {
-        CellKind::Number if is_plain_number(t) => t.to_string(),
-        CellKind::Bool if matches!(t.to_ascii_lowercase().as_str(), "true" | "false") => {
-            t.to_ascii_uppercase()
+        CellKind::Text => quote_str(v),
+        CellKind::Number => {
+            let t = v.trim();
+            if is_plain_number(t) {
+                t.to_string()
+            } else {
+                quote_str(t)
+            }
         }
-        _ => quote_str(t),
+        CellKind::Bool => {
+            let t = v.trim();
+            if matches!(t.to_ascii_lowercase().as_str(), "true" | "false") {
+                t.to_ascii_uppercase()
+            } else {
+                quote_str(t)
+            }
+        }
+        _ => quote_str(v.trim()),
     }
 }
 
@@ -532,7 +555,23 @@ mod tests {
             "(\"c\" IS NULL)"
         );
         assert!(!cmp("c", CellKind::Text, Op::IsNull, "").is_blank());
-        assert!(cmp("c", CellKind::Text, Op::Eq, "  ").is_blank());
+        assert!(cmp("c", CellKind::Text, Op::Contains, "  ").is_blank());
+        assert!(cmp("n", CellKind::Number, Op::Eq, "  ").is_blank());
+    }
+
+    #[test]
+    fn empty_and_whitespace_exact_text_filters_are_not_blank() {
+        for (op, sym) in [(Op::Eq, "="), (Op::Ne, "<>")] {
+            for val in ["", "   "] {
+                let term = cmp("note", CellKind::Text, op, val);
+                assert!(!term.is_blank(), "{op:?} {val:?} must not be blank");
+                let mut f = FilterSet::default();
+                f.push(term);
+                let sql = f.to_sql().expect("exact text filter must compile");
+                assert_eq!(sql, format!("(\"note\" {sym} '{val}')"));
+                assert!(ensure_safe_predicate(&sql).is_ok());
+            }
+        }
     }
 
     #[test]
