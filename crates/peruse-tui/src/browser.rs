@@ -1781,12 +1781,14 @@ mod render_tests {
     fn go_to_normalizes_verbatim_windows_paths() {
         let d = sample("verbatim-dir");
         let mut b = Browser::new(d.clone(), &Config::default());
-        b.go_to(d.join("sub"));
+        b.go_to(d.join("archive"));
+        assert!(b.error.is_none(), "{:?}", b.error);
         let dir_str = b.dir.to_string_lossy();
         assert!(
             !dir_str.starts_with(r"\\?\"),
             "chooser kept a verbatim prefix: {dir_str}"
         );
+        assert!(dir_str.ends_with("archive"), "unexpected dir: {dir_str}");
     }
 
     #[test]

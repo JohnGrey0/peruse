@@ -2545,7 +2545,7 @@ impl App {
     /// anything changed. One value for every overlay keeps the comparison in one
     /// place: a new overlay with a list adds its position here, and the wheel
     /// needs no change.
-    fn overlay_scroll(&self) -> (u16, u16, usize, usize, usize, usize) {
+    fn overlay_scroll(&self) -> (u16, u16, usize, usize, usize, usize, usize, usize) {
         (
             self.help_scroll,
             self.cell_scroll,
@@ -2553,6 +2553,8 @@ impl App {
             self.theme_sel,
             self.settings_sel,
             self.record_sel,
+            self.build_sel,
+            self.pick_sel,
         )
     }
 
@@ -5844,6 +5846,29 @@ mod tests {
         app.on_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         let status = app.status.as_ref().expect("save error must remain visible");
         assert_eq!(status.kind, StatusKind::Error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_builder_mouse_wheel_reports_redraw() {
+        let (mut app, dir) = test_app("build-wheel", "a,b,c,d,e\n1,2,3,4,5\n");
+        let down = wheel(MouseEventKind::ScrollDown, NONE);
+
+        // In Build::Column, wheel scrolling advances `pick_sel` and returns true.
+        app.open_builder();
+        assert_eq!(app.build, Build::Column);
+        let before = app.pick_sel;
+        assert!(app.on_mouse(&down), "wheel in Build::Column must request redraw");
+        assert!(app.pick_sel > before);
+
+        // In Build::List, wheel scrolling advances `build_sel` and returns true.
+        app.fset.push(Term::Raw("a = 1".into()));
+        app.fset.push(Term::Raw("b = 2".into()));
+        app.fset.push(Term::Raw("c = 3".into()));
+        app.build = Build::List;
+        app.build_sel = 0;
+        assert!(app.on_mouse(&down), "wheel in Build::List must request redraw");
+        assert!(app.build_sel > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

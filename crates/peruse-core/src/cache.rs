@@ -554,6 +554,12 @@ fn remove_old_parts(tmp: &Path) {
 /// The function gives `false` when a file that must go stays, because a
 /// process holds it open.
 fn remove_others(base: &Path, dir: &Path, keep: &[&str]) -> bool {
+    // Reject a root that is a symbolic link, a junction, or not a directory.
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        _ => return false,
+    }
     let Ok(list) = fs::read_dir(dir) else {
         return true;
     };
@@ -713,7 +719,11 @@ fn member(path: &Path, rel: &str) -> Option<Member> {
 /// Finds the files of a glob, with the DuckDB function `glob()`. The set is
 /// therefore the set that the engine reads.
 fn resolve_glob(input: &str) -> Option<Target> {
-    let pattern = input.replace('\\', "/");
+    let pattern = if cfg!(windows) {
+        source::tidy_path(&source::untidy_path(input))
+    } else {
+        input.to_string()
+    };
     let wild = pattern.find(['*', '?', '['])?;
     let slash = pattern[..wild].rfind('/');
     let (base, suffix) = match slash {
@@ -758,7 +768,7 @@ fn resolve_glob(input: &str) -> Option<Target> {
     Some(Target {
         identity: format!("{}/{suffix}", identity_of(&probe)),
         members,
-        remote_base: input[..slash.unwrap_or(0)].to_string(),
+        remote_base: pattern[..slash.unwrap_or(0)].to_string(),
         suffix: suffix.to_string(),
         is_glob: true,
         probe,
@@ -937,6 +947,12 @@ fn entries(root: &Path) -> Vec<EntryInfo> {
 }
 
 fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return 0;
+    }
     let Ok(list) = fs::read_dir(dir) else {
         return 0;
     };
@@ -1838,6 +1854,49 @@ mod tests {
             "do not count or delete",
             "remove_others followed the link out of the cache"
         );
+
+        // Also test passing a link directly as the root `dir` argument.
+        let root_link = base.join("root-link");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&root_link)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "could not make a root junction for the test");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &root_link).unwrap();
+        }
+        assert_eq!(dir_bytes(&root_link), 0, "dir_bytes followed a symlink root");
+        assert!(
+            !remove_others(&root_link, &root_link, &[]),
+            "remove_others must refuse a symlink root"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "do not count or delete",
+            "remove_others deleted through a symlink root"
+        );
+        let _ = fs::remove_dir(&root_link).or_else(|_| fs::remove_file(&root_link));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verbatim_windows_glob_resolves_cleanly() {
+        let (base, share, _cache) = setup("verbatim-glob");
+        fs::write(share.join("a.csv"), "id\n1\n").unwrap();
+        fs::write(share.join("b.csv"), "id\n2\n").unwrap();
+        let canon = fs::canonicalize(&share).unwrap();
+        let glob = format!("{}{}*.csv", canon.display(), std::path::MAIN_SEPARATOR);
+        let target = resolve(&glob).expect("verbatim glob must resolve");
+        assert!(target.is_glob);
+        assert_eq!(target.members.len(), 2);
+        assert!(!target.remote_base.starts_with(r"\\?\"));
+        assert!(!target.remote_base.starts_with("//?/"));
         let _ = fs::remove_dir_all(&base);
     }
 
