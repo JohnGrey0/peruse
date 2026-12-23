@@ -120,13 +120,21 @@ This step must come first. Without it, a column with the true name `"update"`
 or a value `'drop table'` would look like a statement that writes.
 
 The clean-up must agree with the scanner of DuckDB, or a `;` could hide from the
-guard but not from DuckDB. Four rules make it agree:
+guard but not from DuckDB. Five rules make it agree:
 
+- DuckDB's `Parser::StripUnicodeSpaces` pre-pass replaces 18 Unicode space
+  codepoints (`U+00A0`, `U+2000..=U+200B`, `U+202F`, `U+205F`, `U+2060`,
+  `U+3000`, and `U+FEFF`) with ASCII spaces before lexing. The scrubber fails
+  closed (`Forbidden("unicode space")`) whenever any of those codepoints appears
+  outside single/escape/dollar-quoted string bodies, double-quoted identifiers,
+  or comments (including at top-level dispatch, identifier boundaries,
+  dollar-quote tags, and `E'…'` multi-line continuations), while still allowing
+  them inside data strings, quoted identifiers, and comments.
 - Unquoted identifiers are scanned as whole tokens using DuckDB's exact flex
   `scan.l` character classes (`ident_start` and `ident_cont`, including `$` and
-  all non-ASCII bytes). A `$` inside an identifier (such as `a$$x$`) never
-  starts a dollar quotation, and a non-ASCII prefix before `e'…'` is one
-  identifier rather than an escape string.
+  non-ASCII bytes other than the stripped Unicode spaces). A `$` inside an
+  identifier (such as `a$$x$`) never starts a dollar quotation, and a non-ASCII
+  prefix before `e'…'` is one identifier rather than an escape string.
 - In an escape string `E'…'`, a backslash hides the next character, and SQL
   multi-line string continuations (whitespace and `--` line comments containing
   a newline, followed by `'`) keep escape-string mode active.
@@ -134,8 +142,12 @@ guard but not from DuckDB. Four rules make it agree:
   the scrubber, and `UESCAPE` is forbidden anywhere, so Unicode escapes cannot
   disguise a forbidden function call or separate a function name from `(`.
 - Dollar-quoted tags follow DuckDB's flex `dolq_start` and `dolq_cont` classes
-  (including non-ASCII symbols), while numeric literals and parameters such as
-  `$1` keep their exact token boundaries.
+  (including non-ASCII symbols), while numeric literals match DuckDB 1.5.5's
+  exact flex `{integer}` (`[0-9](_?[0-9])*`), `{decimal}`, and `{real}` rules
+  (no `0x`/`0b` numeric prefixes, and underscores only between ASCII digits) so
+  a trailing identifier such as `0x1$$` or `1_$$` cannot desync from DuckDB's
+  lexer while parameters such as `$1` and valid literals such as `1_000` or
+  `1e5$$…$$` keep their exact token boundaries.
 
 The function also counts the statements. A semicolon separates two statements
 only when text is on both sides of it. One semicolon at the end is therefore

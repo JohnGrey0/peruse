@@ -182,6 +182,13 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
 
     while i < b.len() {
         let c = b[i];
+        // DuckDB's `Parser::StripUnicodeSpaces` replaces 18 Unicode space
+        // codepoints with ASCII spaces before lexing. Fail closed whenever any
+        // appears outside string bodies, double-quoted identifiers, and
+        // comments so they cannot split tokens or disguise keywords or calls.
+        if is_duckdb_unicode_space(c) {
+            return Err(GuardError::Forbidden("unicode space".into()));
+        }
         // A comment that starts with -- and ends at the end of the line.
         // DuckDB ends the comment at a carriage return as well as at a line
         // feed, so the guard must end it at both. A guard that ended it at the
@@ -252,11 +259,11 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
             current_has_content = true;
             continue;
         }
-        // A numeric literal (hex, binary, integer, decimal, or scientific
-        // notation). Consuming it as one token keeps `1e5$$...$$`,
-        // `.5e5$$...$$`, `0x1$$...$$`, and `0b1$$...$$` aligned with DuckDB's
-        // lexer so a following `$` starts a dollar quotation instead of being
-        // swallowed as part of an identifier.
+        // A numeric literal (`{integer}`, `{decimal}`, or `{real}`) matching
+        // DuckDB 1.5.5's flex `scan.l`. Consuming it as one token keeps valid
+        // literals such as `1e5$$...$$` and `.5e5$$...$$` aligned with DuckDB
+        // while letting `0x1$$`, `0b1$$`, and trailing-underscore forms split
+        // into number + identifier just as DuckDB does.
         if c.is_ascii_digit() || (c == '.' && i + 1 < b.len() && b[i + 1].is_ascii_digit()) {
             let end = scan_number(&b, i);
             for &ch in &b[i..end] {
@@ -328,7 +335,7 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
         // `{dolqdelim}` start while a parameter such as `$1` still fails
         // `dollar_tag` and stays an ordinary character.
         if c == '$'
-            && let Some(body_start) = dollar_tag(&b, i)
+            && let Some(body_start) = dollar_tag(&b, i)?
         {
             // The closing tag is the same `$tag$`.
             let close: Vec<char> = b[i..body_start].to_vec();
@@ -370,24 +377,46 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
     Ok((out, statements > 1))
 }
 
-/// Matches DuckDB's flex `{ident_start}` (`[A-Za-z\200-\377_]`).
+/// Matches the 18 Unicode space codepoints that DuckDB's
+/// `Parser::StripUnicodeSpaces` replaces with ASCII spaces before lexing.
+fn is_duckdb_unicode_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}'
+            | '\u{2000}'..='\u{200B}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{2060}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Matches DuckDB's flex `{ident_start}` (`[A-Za-z\200-\377_]`), excluding
+/// Unicode spaces stripped by `Parser::StripUnicodeSpaces`.
 fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+    c.is_ascii_alphabetic() || c == '_' || (!c.is_ascii() && !is_duckdb_unicode_space(c))
 }
 
-/// Matches DuckDB's flex `{ident_cont}` (`[A-Za-z\200-\377_0-9\$]`).
+/// Matches DuckDB's flex `{ident_cont}` (`[A-Za-z\200-\377_0-9\$]`), excluding
+/// Unicode spaces stripped by `Parser::StripUnicodeSpaces`.
 fn is_ident_cont(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+    c.is_ascii_alphanumeric()
+        || c == '_'
+        || c == '$'
+        || (!c.is_ascii() && !is_duckdb_unicode_space(c))
 }
 
-/// Matches DuckDB's flex `{dolq_start}` (`[A-Za-z\200-\377_]`).
+/// Matches DuckDB's flex `{dolq_start}` (`[A-Za-z\200-\377_]`), excluding
+/// Unicode spaces stripped by `Parser::StripUnicodeSpaces`.
 fn is_dolq_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+    c.is_ascii_alphabetic() || c == '_' || (!c.is_ascii() && !is_duckdb_unicode_space(c))
 }
 
-/// Matches DuckDB's flex `{dolq_cont}` (`[A-Za-z\200-\377_0-9]`).
+/// Matches DuckDB's flex `{dolq_cont}` (`[A-Za-z\200-\377_0-9]`), excluding
+/// Unicode spaces stripped by `Parser::StripUnicodeSpaces`.
 fn is_dolq_cont(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+    c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !is_duckdb_unicode_space(c))
 }
 
 /// Scans a single-quoted string starting at `quote_pos`, where `b[quote_pos]`
@@ -416,7 +445,7 @@ fn scan_single_quoted(b: &[char], quote_pos: usize, e_string: bool) -> Result<us
             }
             i += 1;
             if e_string
-                && let Some(next_quote) = quote_continue_after(b, i)
+                && let Some(next_quote) = quote_continue_after(b, i)?
             {
                 i = next_quote + 1;
                 continue;
@@ -431,8 +460,9 @@ fn scan_single_quoted(b: &[char], quote_pos: usize, e_string: bool) -> Result<us
 /// spaces, tabs, form feeds, newlines, and `--` line comments containing at
 /// least one `\n` or `\r`, followed immediately by `'`.
 ///
+/// Fails closed if any DuckDB Unicode space appears outside a `--` comment.
 /// Returns the index of that next `'`, or `None` if no continuation follows.
-fn quote_continue_after(b: &[char], mut j: usize) -> Option<usize> {
+fn quote_continue_after(b: &[char], mut j: usize) -> Result<Option<usize>, GuardError> {
     let mut saw_newline = false;
     while j < b.len() {
         match b[j] {
@@ -447,59 +477,50 @@ fn quote_continue_after(b: &[char], mut j: usize) -> Option<usize> {
                     j += 1;
                 }
             }
-            '\'' if saw_newline => return Some(j),
-            _ => return None,
+            '\'' if saw_newline => return Ok(Some(j)),
+            c if is_duckdb_unicode_space(c) => {
+                return Err(GuardError::Forbidden("unicode space".into()));
+            }
+            _ => return Ok(None),
         }
     }
-    None
+    Ok(None)
 }
 
-/// Scans one DuckDB numeric literal starting at `start` and returns the index
-/// immediately after it.
-fn scan_number(b: &[char], start: usize) -> usize {
-    let mut i = start;
-    if b[i] == '0' && i + 2 < b.len() {
-        let base = b[i + 1];
-        if (base == 'x' || base == 'X') && (b[i + 2].is_ascii_hexdigit() || b[i + 2] == '_') {
-            let mut j = i + 2;
-            let mut has_digit = false;
-            while j < b.len() && (b[j].is_ascii_hexdigit() || b[j] == '_') {
-                if b[j].is_ascii_hexdigit() {
-                    has_digit = true;
-                }
-                j += 1;
-            }
-            if has_digit {
-                return j;
-            }
-        }
-        if (base == 'b' || base == 'B') && matches!(b[i + 2], '0' | '1' | '_') {
-            let mut j = i + 2;
-            let mut has_digit = false;
-            while j < b.len() && matches!(b[j], '0' | '1' | '_') {
-                if b[j] == '0' || b[j] == '1' {
-                    has_digit = true;
-                }
-                j += 1;
-            }
-            if has_digit {
-                return j;
-            }
+/// Matches DuckDB's flex `{integer}` rule (`[0-9](_?[0-9])*`) starting at `i`
+/// and returns the index immediately after the integer digits.
+fn scan_int_digits(b: &[char], mut i: usize) -> usize {
+    if i >= b.len() || !b[i].is_ascii_digit() {
+        return i;
+    }
+    i += 1;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            i += 1;
+        } else if b[i] == '_' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+            i += 2;
+        } else {
+            break;
         }
     }
+    i
+}
+
+/// Scans one DuckDB numeric literal (`{integer}`, `{decimal}`, or `{real}`)
+/// starting at `start` and returns the index immediately after it.
+///
+/// DuckDB 1.5.5's flex `scan.l` does not lex `0x`/`0b` prefixes as numeric
+/// literals and allows underscores only between ASCII digits.
+fn scan_number(b: &[char], start: usize) -> usize {
+    let mut i = start;
     if b[i] == '.' {
-        i += 1;
-        while i < b.len() && (b[i].is_ascii_digit() || b[i] == '_') {
-            i += 1;
-        }
+        i = scan_int_digits(b, i + 1);
     } else {
-        while i < b.len() && (b[i].is_ascii_digit() || b[i] == '_') {
-            i += 1;
-        }
+        i = scan_int_digits(b, i);
         if i < b.len() && b[i] == '.' && !(i + 1 < b.len() && b[i + 1] == '.') {
             i += 1;
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == '_') {
-                i += 1;
+            if i < b.len() && b[i].is_ascii_digit() {
+                i = scan_int_digits(b, i);
             }
         }
     }
@@ -508,15 +529,8 @@ fn scan_number(b: &[char], start: usize) -> usize {
         if j < b.len() && (b[j] == '+' || b[j] == '-') {
             j += 1;
         }
-        let mut has_digit = false;
-        while j < b.len() && (b[j].is_ascii_digit() || b[j] == '_') {
-            if b[j].is_ascii_digit() {
-                has_digit = true;
-            }
-            j += 1;
-        }
-        if has_digit {
-            i = j;
+        if j < b.len() && b[j].is_ascii_digit() {
+            i = scan_int_digits(b, j);
         }
     }
     i
@@ -527,23 +541,30 @@ fn scan_number(b: &[char], start: usize) -> usize {
 ///
 /// The function gives the index of the first character of the body, after the
 /// opening `$tag$`, or `None` when the characters are not a dollar quotation. A
-/// tag follows DuckDB's flex `{dolq_start}` and `{dolq_cont}` rules.
-fn dollar_tag(b: &[char], start: usize) -> Option<usize> {
+/// tag follows DuckDB's flex `{dolq_start}` and `{dolq_cont}` rules, and fails
+/// closed if any DuckDB Unicode space appears inside the candidate tag.
+fn dollar_tag(b: &[char], start: usize) -> Result<Option<usize>, GuardError> {
     debug_assert_eq!(b[start], '$');
     let mut j = start + 1;
     // An empty tag: `$$`.
     if j < b.len() && b[j] == '$' {
-        return Some(j + 1);
+        return Ok(Some(j + 1));
+    }
+    if j < b.len() && is_duckdb_unicode_space(b[j]) {
+        return Err(GuardError::Forbidden("unicode space".into()));
     }
     // A tag starts with `{dolq_start}`, not a digit.
     if j >= b.len() || !is_dolq_start(b[j]) {
-        return None;
+        return Ok(None);
     }
     j += 1;
     while j < b.len() && is_dolq_cont(b[j]) {
         j += 1;
     }
-    (j < b.len() && b[j] == '$').then_some(j + 1)
+    if j < b.len() && is_duckdb_unicode_space(b[j]) {
+        return Err(GuardError::Forbidden("unicode space".into()));
+    }
+    Ok((j < b.len() && b[j] == '$').then_some(j + 1))
 }
 
 /// Gives the name of a forbidden function that the clean text calls, if any.
@@ -1374,13 +1395,11 @@ mod tests {
         );
 
         // Numeric literals followed immediately by `$$` keep DuckDB's token
-        // boundary (`1e5`, `0x1`, `.5e5` are numbers, then `$$` starts a
+        // boundary (`1e5` and `.5e5` are numbers, then `$$` starts a
         // dollar-quoted string).
         for q in [
             "SELECT 1e5$$'$$; DROP TABLE t; --'",
             "SELECT .5e5$$'$$; DROP TABLE t; --'",
-            "SELECT 0x1$$'$$; DROP TABLE t; --'",
-            "SELECT 0b1$$'$$; DROP TABLE t; --'",
         ] {
             assert_eq!(
                 ensure_read_only(q),
@@ -1388,6 +1407,184 @@ mod tests {
                 "numeric literal before dollar quote must not desync: {q}"
             );
         }
+    }
+
+    #[test]
+    fn unicode_spaces_outside_literals_and_comments_are_rejected_matching_duckdb() {
+        // Live check against bundled DuckDB 1.5.5: Parser::StripUnicodeSpaces
+        // turns all 18 codepoints into ASCII spaces outside literals/comments,
+        // while preserving NBSP inside a string literal.
+        let all_spaces: [char; 18] = [
+            '\u{00A0}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+            '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{200B}', '\u{202F}',
+            '\u{205F}', '\u{2060}', '\u{3000}', '\u{FEFF}',
+        ];
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        for sp in all_spaces {
+            let sql = format!("SELECT{sp}1");
+            let v: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 1, "DuckDB stripped U+{:04X}", sp as u32);
+
+            assert_eq!(
+                ensure_read_only(&sql),
+                Err(GuardError::Forbidden("unicode space".into())),
+                "ensure_read_only must reject U+{:04X}",
+                sp as u32
+            );
+            assert_eq!(
+                ensure_safe_predicate(&format!("1{sp}={sp}1")),
+                Err(GuardError::Forbidden("unicode space".into())),
+                "ensure_safe_predicate must reject U+{:04X}",
+                sp as u32
+            );
+            assert_eq!(
+                ensure_view_body_read_only(&format!("CREATE VIEW v AS SELECT{sp}1")),
+                Err(GuardError::Forbidden("unicode space".into())),
+                "ensure_view_body_read_only must reject U+{:04X}",
+                sp as u32
+            );
+            assert_eq!(
+                ensure_macro_body_read_only(&format!("SELECT{sp}1")),
+                Err(GuardError::Forbidden("unicode space".into())),
+                "ensure_macro_body_read_only must reject U+{:04X}",
+                sp as u32
+            );
+            assert_eq!(
+                ensure_table_ddl_read_only(&format!("CREATE TABLE t (a INT DEFAULT 1{sp}+ 1)")),
+                Err(GuardError::Forbidden("unicode space".into())),
+                "ensure_table_ddl_read_only must reject U+{:04X}",
+                sp as u32
+            );
+            assert_eq!(
+                ensure_column_expr_read_only(&format!("1{sp}+ 1")),
+                Err(GuardError::Forbidden("unicode space".into())),
+                "ensure_column_expr_read_only must reject U+{:04X}",
+                sp as u32
+            );
+        }
+
+        // Specific token-splitting and bypass payloads using Unicode spaces.
+        for q in [
+            "SELECT write_log\u{00A0}('x', level := 'warn')",
+            "SELECT * FROM enable_logging\u{00A0}('x')",
+            "EXPLAIN \u{00A0}COPY src TO 'out.csv'",
+            "SELECT * FROM \u{00A0}U&\"enable_logging\"('x')",
+            "SELECT \u{00A0}E'\\''; COPY src TO 'out.csv'; --'",
+            "SELECT /* ' */ \u{00A0}e'\\'; COPY src TO 'out.csv'; --'",
+            "SELECT E'a'\u{00A0}\n'\\''; COPY src TO 'out.csv'; --'",
+            "SELECT E'a'\n\u{00A0}'\\''; COPY src TO 'out.csv'; --'",
+            "SELECT $\u{00A0}$x$\u{00A0}$",
+            "SELECT $a\u{00A0}b$x$a\u{00A0}b$",
+            "SELECT \"write_log\"\u{00A0}('x')",
+        ] {
+            assert_eq!(
+                ensure_read_only(q),
+                Err(GuardError::Forbidden("unicode space".into())),
+                "must fail closed on unicode space: {q:?}"
+            );
+        }
+
+        // Legitimate strings, double-quoted identifiers, dollar strings, and
+        // comments containing NBSP or ideographic spaces still pass.
+        let s: String = conn
+            .query_row("SELECT 'a\u{00A0}b'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s, "a\u{00A0}b");
+        for q in [
+            "SELECT 'a\u{00A0}b' FROM src",
+            "SELECT 'a\u{3000}b' FROM src",
+            "SELECT E'a\u{00A0}b' FROM src",
+            "SELECT $$a\u{00A0}b$$ FROM src",
+            "SELECT \"a\u{00A0}b\" FROM src",
+            "SELECT 1 -- a\u{00A0}b\n",
+            "SELECT 1 /* a\u{00A0}b */",
+        ] {
+            assert!(
+                ensure_read_only(q).is_ok(),
+                "unicode space inside literal or comment should pass: {q:?}"
+            );
+        }
+        assert!(ensure_safe_predicate("name = 'a\u{00A0}b'").is_ok());
+        assert!(ensure_safe_predicate("name = 'a\u{3000}b'").is_ok());
+    }
+
+    #[test]
+    fn numeric_lexer_desync_payloads_match_duckdb_and_are_rejected() {
+        // Live check against bundled DuckDB 1.5.5: each of these 9 prefixes
+        // lexes as a number followed by an unquoted identifier ending in `$$`,
+        // NOT as a number followed by a dollar-quoted string.
+        let desync_prefixes = [
+            "0x1$$",
+            "0b1$$",
+            "1_$$",
+            "1__2$$",
+            "1.2_$$",
+            "1._2$$",
+            ".5_$$",
+            "1e5_$$",
+            "1e_5$$",
+        ];
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        for p in desync_prefixes {
+            let probe = format!("SELECT {p}; SELECT 42;");
+            let mut stmt = conn.prepare(&format!("SELECT {p}")).unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            assert!(
+                rows.next().unwrap().is_some(),
+                "DuckDB should lex {p} as number + alias"
+            );
+            // In live DuckDB, `SELECT <p>; SELECT 42; --$$` executes two
+            // statements, confirming `$$` did NOT start a dollar quote.
+            assert!(
+                conn.execute_batch(&format!("{probe} --$$")).is_ok(),
+                "DuckDB should treat `;` after {p} as statement break"
+            );
+
+            // Guard must reject statement stacking and filter breakout for all 9.
+            let q = format!("SELECT {p}; COPY src TO 'out.csv'; --$$");
+            assert_eq!(
+                ensure_read_only(&q),
+                Err(GuardError::MultipleStatements),
+                "ensure_read_only must reject numeric desync: {q}"
+            );
+            let pred_stack = format!("1 = {p}; COPY src TO 'out.csv'; --$$");
+            assert_eq!(
+                ensure_safe_predicate(&pred_stack),
+                Err(GuardError::MultipleStatements),
+                "ensure_safe_predicate must reject stacked numeric desync: {pred_stack}"
+            );
+            let pred_break = format!("1 = {p}) ORDER BY 1 --$$");
+            assert_eq!(
+                ensure_safe_predicate(&pred_break),
+                Err(GuardError::UnbalancedParens),
+                "ensure_safe_predicate must reject paren breakout numeric desync: {pred_break}"
+            );
+        }
+
+        // Valid numeric forms with underscores and valid number + dollar quote
+        // still execute in DuckDB and pass the guard.
+        let n1: i64 = conn
+            .query_row("SELECT 1_000", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n1, 1000);
+        let n2: f64 = conn
+            .query_row("SELECT 1_000.2_5e+1_0", [], |r| r.get(0))
+            .unwrap();
+        assert!((n2 - 1000.25e10).abs() < 1.0);
+        let s3: String = conn
+            .query_row("SELECT 1e5, $$a ; b$$", [], |r| r.get(1))
+            .unwrap();
+        assert_eq!(s3, "a ; b");
+
+        for q in [
+            "SELECT 1_000 FROM src",
+            "SELECT 1_000.2_5e+1_0 FROM src",
+            "SELECT 1e5$$a ; b$$ FROM src",
+            "SELECT 1_000$$a ; b$$ FROM src",
+        ] {
+            assert!(ensure_read_only(q).is_ok(), "valid numeric query failed: {q}");
+        }
+        assert!(ensure_safe_predicate("amount > 1_000 AND rate = 1_000.2_5e+1_0").is_ok());
     }
 
     #[test]

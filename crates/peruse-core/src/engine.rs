@@ -6375,4 +6375,136 @@ mod tests {
         assert_eq!(db_path(p), source::tidy_path(p));
     }
 
+    #[test]
+    fn loop5_unicode_space_and_numeric_desync_bypasses_are_refused_by_engine() {
+        let d = tmpdir("engine-loop5-bypasses");
+        let p = write_csv(&d, "s.csv", "id,name\n1,a\u{00A0}b\n2,plain\n");
+        let out = db_path(&d.join("pwn.log"));
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+
+        // 1. All 18 DuckDB Unicode space codepoints fail closed in both SQL
+        // queries and filter predicates.
+        let all_spaces: [char; 18] = [
+            '\u{00A0}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+            '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{200B}', '\u{202F}',
+            '\u{205F}', '\u{2060}', '\u{3000}', '\u{FEFF}',
+        ];
+        for sp in all_spaces {
+            let sql_view = View {
+                base: Base::Sql(format!("SELECT{sp}* FROM src")),
+                ..View::default()
+            };
+            let err = e.describe(&sql_view).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("unicode space"),
+                "expected unicode space error for U+{:04X}: {err:#}",
+                sp as u32
+            );
+            let filter_view = View {
+                filter: Some(format!("id{sp}= 1")),
+                ..View::default()
+            };
+            assert!(e.count(&filter_view).is_err());
+        }
+
+        // Specific Unicode space attack shapes.
+        let unicode_attacks = [
+            "SELECT write_log\u{00A0}('pwn', level := 'warn')".to_string(),
+            format!(
+                "SELECT * FROM enable_logging\u{00A0}(storage := 'file', storage_path := '{out}')"
+            ),
+            format!("EXPLAIN \u{00A0}COPY src TO '{out}'"),
+            format!(
+                "SELECT * FROM \u{00A0}U&\"enable_logging\"(storage := 'file', storage_path := '{out}')"
+            ),
+            format!("SELECT \u{00A0}E'\\''; COPY src TO '{out}'; --'"),
+            format!("SELECT /* ' */ \u{00A0}e'\\'; COPY src TO '{out}'; --'"),
+        ];
+        for sql in &unicode_attacks {
+            let view = View {
+                base: Base::Sql(sql.clone()),
+                ..View::default()
+            };
+            let err = e
+                .describe(&view)
+                .expect_err(&format!("engine allowed unicode attack: {sql:?}"));
+            assert!(format!("{err:#}").contains("unicode space"), "{err:#}");
+            assert!(e.count(&view).is_err());
+        }
+
+        // NBSP inside a string literal still succeeds in Engine queries and
+        // filters.
+        let nbsp_sql = View {
+            base: Base::Sql("SELECT 'a\u{00A0}b' AS s".into()),
+            ..View::default()
+        };
+        let nbsp_schema = e.describe(&nbsp_sql).unwrap();
+        let nbsp_page = e.page(&nbsp_sql, &nbsp_schema, 10, 0).unwrap();
+        assert_eq!(nbsp_page.nrows, 1);
+        assert_eq!(nbsp_page.cell(0, 0), Some("a\u{00A0}b"));
+
+        let nbsp_filter = View {
+            filter: Some("name = 'a\u{00A0}b'".into()),
+            ..View::default()
+        };
+        assert_eq!(e.count(&nbsp_filter).unwrap(), 1);
+
+        // 2. All 9 numeric-lexer desync payloads are refused in Engine SQL and
+        // filter predicates.
+        let desync_prefixes = [
+            "0x1$$",
+            "0b1$$",
+            "1_$$",
+            "1__2$$",
+            "1.2_$$",
+            "1._2$$",
+            ".5_$$",
+            "1e5_$$",
+            "1e_5$$",
+        ];
+        for prefix in desync_prefixes {
+            let sql_view = View {
+                base: Base::Sql(format!("SELECT {prefix}; COPY src TO '{out}'; --$$")),
+                ..View::default()
+            };
+            let err = e
+                .describe(&sql_view)
+                .expect_err(&format!("engine allowed numeric desync: {prefix}"));
+            assert!(
+                format!("{err:#}").contains("only one statement"),
+                "for {prefix}: {err:#}"
+            );
+            assert!(e.count(&sql_view).is_err());
+
+            let filter_stack = View {
+                filter: Some(format!("id = {prefix}; COPY src TO '{out}'; --$$")),
+                ..View::default()
+            };
+            assert!(e.count(&filter_stack).is_err());
+
+            let filter_break = View {
+                filter: Some(format!("id = {prefix}) ORDER BY 1 --$$")),
+                ..View::default()
+            };
+            assert!(e.count(&filter_break).is_err());
+        }
+
+        // Valid underscore and scientific numeric forms still execute cleanly.
+        for sql in [
+            "SELECT 1_000 AS n",
+            "SELECT 1_000.2_5e+1_0 AS n",
+            "SELECT 1e5 AS n, $$a ; b$$ AS s",
+        ] {
+            let view = View {
+                base: Base::Sql(sql.into()),
+                ..View::default()
+            };
+            let schema = e.describe(&view).unwrap();
+            let page = e.page(&view, &schema, 10, 0).unwrap();
+            assert_eq!(page.nrows, 1, "failed valid query: {sql}");
+        }
+
+        assert!(!d.join("pwn.log").exists(), "an attack created a file");
+    }
+
 }
