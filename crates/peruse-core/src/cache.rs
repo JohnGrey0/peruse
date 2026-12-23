@@ -548,6 +548,9 @@ fn remove_old_parts(tmp: &Path) {
 /// Removes each file below `dir` that is not in `keep`, and each directory
 /// that is then empty.
 ///
+/// The function never follows a symbolic link or a junction. It removes only
+/// the link itself when the link is not in `keep`.
+///
 /// The function gives `false` when a file that must go stays, because a
 /// process holds it open.
 fn remove_others(base: &Path, dir: &Path, keep: &[&str]) -> bool {
@@ -557,17 +560,27 @@ fn remove_others(base: &Path, dir: &Path, keep: &[&str]) -> bool {
     let mut all = true;
     for e in list.flatten() {
         let p = e.path();
-        if p.is_dir() {
-            all &= remove_others(base, &p, keep);
-            let _ = fs::remove_dir(&p);
-        } else {
-            let rel = p
-                .strip_prefix(base)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if !keep.contains(&rel.as_str()) && fs::remove_file(&p).is_err() && p.exists() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            all = false;
+            continue;
+        };
+        let rel = p
+            .strip_prefix(base)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if meta.file_type().is_symlink() {
+            if !keep.contains(&rel.as_str())
+                && fs::remove_file(&p).is_err()
+                && fs::remove_dir(&p).is_err()
+                && fs::symlink_metadata(&p).is_ok()
+            {
                 all = false;
             }
+        } else if meta.is_dir() {
+            all &= remove_others(base, &p, keep);
+            let _ = fs::remove_dir(&p);
+        } else if !keep.contains(&rel.as_str()) && fs::remove_file(&p).is_err() && p.exists() {
+            all = false;
         }
     }
     all
@@ -634,6 +647,8 @@ struct Target {
     /// The part of the input after the base: the name of the file, or the
     /// part of the glob with the wildcards.
     suffix: String,
+    /// `true` when the target came from a glob pattern, and not one file.
+    is_glob: bool,
     /// The directory to test for a network drive.
     probe: PathBuf,
 }
@@ -644,10 +659,10 @@ struct Target {
 /// Peruse can copy. The engine then opens the input itself, and its message
 /// says what is wrong.
 fn resolve(input: &str) -> Option<Target> {
-    if source::looks_like_glob(input) {
+    let path = Path::new(input);
+    if !path.is_file() && source::looks_like_glob(input) {
         return resolve_glob(input);
     }
-    let path = Path::new(input);
     let name = path.file_name()?.to_str()?.to_string();
     let base = input.strip_suffix(name.as_str())?;
     let remote_base = base.trim_end_matches(['/', '\\']).to_string();
@@ -678,6 +693,7 @@ fn resolve(input: &str) -> Option<Target> {
         members,
         remote_base,
         suffix: name,
+        is_glob: false,
         probe,
     })
 }
@@ -744,6 +760,7 @@ fn resolve_glob(input: &str) -> Option<Target> {
         members,
         remote_base: input[..slash.unwrap_or(0)].to_string(),
         suffix: suffix.to_string(),
+        is_glob: true,
         probe,
     })
 }
@@ -811,8 +828,8 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
     // version of Peruse gets the marker here, the first time this version uses
     // it. Refer to [`MARKER`] and [`remove_entry`].
     let _ = fs::write(entry.join(MARKER), b"peruse local copy cache entry\n");
-    let local_input = if source::looks_like_glob(&t.suffix) {
-        let d = data.to_string_lossy().replace('\\', "/");
+    let local_input = if t.is_glob {
+        let d = source::tidy_path(&data);
         // A directory name with a wildcard character would change the glob.
         if source::looks_like_glob(&d) {
             return Plan::InPlace(None);
@@ -899,7 +916,10 @@ fn entries(root: &Path) -> Vec<EntryInfo> {
         return Vec::new();
     };
     list.flatten()
-        .filter(|e| e.path().is_dir())
+        .filter(|e| {
+            fs::symlink_metadata(e.path())
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        })
         .map(|e| {
             let dir = e.path();
             let manifest = read_manifest(&dir);
@@ -923,10 +943,15 @@ fn dir_bytes(dir: &Path) -> u64 {
     list.flatten()
         .map(|e| {
             let p = e.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                return 0;
+            };
+            if meta.file_type().is_symlink() {
+                0
+            } else if meta.is_dir() {
                 dir_bytes(&p)
             } else {
-                e.metadata().map(|m| m.len()).unwrap_or(0)
+                meta.len()
             }
         })
         .sum()
@@ -1761,6 +1786,59 @@ mod tests {
         // A new key would copy each file again after an update.
         assert_eq!(key_of(""), "cbf29ce484222325");
         assert_eq!(key_of("a"), "af63dc4c8601ec8c");
+    }
+
+    #[test]
+    fn a_bracketed_file_resolves_as_one_file_and_not_a_glob() {
+        let (base, share, _cache) = setup("bracketed");
+        let f = share.join("report[1].csv");
+        fs::write(&f, "id\n1\n").unwrap();
+        let t = resolve(f.to_str().unwrap()).expect("must resolve literal file");
+        assert!(!t.is_glob);
+        assert_eq!(t.members.len(), 1);
+        assert_eq!(t.suffix, "report[1].csv");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_others_and_dir_bytes_never_follow_links() {
+        let (base, _, _) = setup("links-layer-e");
+        let data = base.join("data");
+        let outside = base.join("outside");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(data.join("keep.csv"), "12345").unwrap();
+        fs::write(outside.join("secret.txt"), "do not count or delete").unwrap();
+
+        let link = data.join("link");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "could not make a junction for the test");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+        }
+
+        // `dir_bytes` must count only `keep.csv` and skip the linked directory.
+        assert_eq!(dir_bytes(&data), 5);
+
+        // `remove_others` removes the link itself and leaves the target intact.
+        assert!(remove_others(&data, &data, &["keep.csv"]));
+        assert!(fs::symlink_metadata(&link).is_err(), "the link must be gone");
+        assert!(data.join("keep.csv").is_file(), "the kept file must stay");
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "do not count or delete",
+            "remove_others followed the link out of the cache"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -258,23 +258,43 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
         }
         // An identifier between double quotation marks. Two double
         // quotation marks in the identifier are one quotation mark.
+        //
+        // DuckDB also accepts a function name in double quotation marks. If
+        // the decoded name is a forbidden function, keep that name so
+        // `contains_forbidden_call` rejects a call while still allowing a
+        // column with the same name.
         if c == '"' {
             i += 1;
+            let mut ident = String::new();
             loop {
                 if i >= b.len() {
                     return Err(GuardError::UnterminatedLiteral);
                 }
                 if b[i] == '"' {
                     if i + 1 < b.len() && b[i + 1] == '"' {
+                        ident.push('"');
                         i += 2;
                         continue;
                     }
                     i += 1;
                     break;
                 }
+                ident.push(b[i]);
                 i += 1;
             }
-            out.push_str(" id ");
+            let lower = ident.to_ascii_lowercase();
+            if FORBIDDEN_FUNCTIONS.contains(&lower.as_str()) {
+                out.push(' ');
+                if FORBIDDEN_ANYWHERE.contains(&lower.to_ascii_uppercase().as_str()) {
+                    // A column named "checkpoint" is safe unless `(` follows.
+                    // A prefix keeps it out of the keyword scan.
+                    out.push_str("__qfn_");
+                }
+                out.push_str(&lower);
+                out.push(' ');
+            } else {
+                out.push_str(" id ");
+            }
             current_has_content = true;
             continue;
         }
@@ -379,13 +399,14 @@ fn contains_forbidden_call(scrubbed: &str) -> Option<String> {
                 i += 1;
             }
             let word: String = b[start..i].iter().collect::<String>().to_ascii_lowercase();
-            if FORBIDDEN_FUNCTIONS.contains(&word.as_str()) {
+            let name = word.strip_prefix("__qfn_").unwrap_or(&word);
+            if FORBIDDEN_FUNCTIONS.contains(&name) {
                 let mut k = i;
                 while k < b.len() && b[k].is_whitespace() {
                     k += 1;
                 }
                 if k < b.len() && b[k] == '(' {
-                    return Some(word);
+                    return Some(name.to_string());
                 }
             }
         } else {
@@ -756,6 +777,42 @@ mod tests {
         assert!(ensure_read_only("SELECT * FROM src WHERE query = 'x'").is_ok());
         // A space between the name and the `(` is still a call.
         assert!(ensure_read_only("SELECT * FROM query ('DROP TABLE t')").is_err());
+    }
+
+    #[test]
+    fn double_quoted_forbidden_functions_are_refused() {
+        // Layer A: a double-quoted function call cannot bypass the guard.
+        for (q, want) in [
+            ("SELECT * FROM \"query\"('DROP TABLE t')", "query"),
+            ("SELECT * FROM \"QUERY\" ('DROP TABLE t')", "query"),
+            ("SELECT * FROM \"enable_logging\"('x')", "enable_logging"),
+            ("SELECT \"write_log\"('x')", "write_log"),
+            ("SELECT * FROM \"checkpoint\"()", "checkpoint"),
+            ("SELECT * FROM \"checkpoint\" /* note */ ()", "checkpoint"),
+        ] {
+            assert_eq!(
+                ensure_read_only(q),
+                Err(GuardError::Forbidden(want.into())),
+                "should refuse: {q}"
+            );
+        }
+
+        // Layer B: a stored view or macro with a quoted call is also refused.
+        assert_eq!(
+            ensure_view_body_read_only("CREATE VIEW v AS SELECT * FROM \"query\"('DROP TABLE t')"),
+            Err(GuardError::Forbidden("query".into()))
+        );
+        assert_eq!(
+            ensure_macro_body_read_only("SELECT \"write_log\"('x')"),
+            Err(GuardError::Forbidden("write_log".into()))
+        );
+
+        // Columns with the same quoted names still pass without `(`.
+        assert!(ensure_read_only("SELECT \"query\" FROM src").is_ok());
+        assert!(ensure_read_only("SELECT \"checkpoint\" FROM src").is_ok());
+        assert!(ensure_read_only("SELECT \"write_log\" FROM src").is_ok());
+        // Doubled quotes decode to a literal quote, so this is not `query`.
+        assert!(ensure_read_only("SELECT \"qu\"\"ery\"(1) FROM src").is_ok());
     }
 
     #[test]

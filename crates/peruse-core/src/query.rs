@@ -23,6 +23,14 @@ use crate::model::{CellKind, Column, Schema, MAX_CELL_CHARS};
 /// a larger limit. Refer to [`display_projection`].
 pub const BAND_VALUE_CHARS: usize = 64;
 
+/// The largest number of characters that the cell inspector reads from the
+/// database.
+///
+/// A cell can hold tens of megabytes of text. Reading all of it into memory
+/// and wrapping every line takes seconds. This limit keeps ordinary cells
+/// complete and bounds very large ones.
+pub const MAX_INSPECT_CHARS: usize = 262_144;
+
 /// Puts an identifier in double quotation marks, for a generated statement.
 /// A double quotation mark in the name becomes two double quotation marks.
 pub fn quote_ident(name: &str) -> String {
@@ -239,9 +247,13 @@ impl View {
     }
 
     /// Gives ` WHERE (...)`, or an empty text when the view has no filter.
+    ///
+    /// The line break before `)` stops a trailing `--` comment inside the
+    /// filter from commenting out the closing parenthesis and the rest of the
+    /// statement.
     fn where_clause(&self) -> String {
         match &self.filter {
-            Some(f) if !f.trim().is_empty() => format!(" WHERE ({})", f.trim()),
+            Some(f) if !f.trim().is_empty() => format!(" WHERE ({}\n)", f.trim()),
             _ => String::new(),
         }
     }
@@ -395,11 +407,13 @@ impl View {
 
     /// Builds the statement that reads one cell for the cell inspector.
     ///
-    /// The statement gives the complete value. The statement for a page gives
-    /// a short form of a long value.
+    /// The statement caps the value at one character past
+    /// [`MAX_INSPECT_CHARS`] so the caller can detect truncation and add a
+    /// notice without transferring megabytes from DuckDB.
     pub fn cell_sql(&self, column: &str, offset: u64) -> String {
+        let take = MAX_INSPECT_CHARS + 1;
         format!(
-            "SELECT CAST({} AS VARCHAR) FROM {}{}{} LIMIT 1 OFFSET {offset}",
+            "SELECT substr(CAST({} AS VARCHAR), 1, {take}) FROM {}{}{} LIMIT 1 OFFSET {offset}",
             quote_ident(column),
             self.sorted_relation(),
             self.where_clause(),
@@ -618,6 +632,7 @@ impl View {
         from_row: u64,
         scan_rows: u64,
         limit: u32,
+        descending: bool,
     ) -> String {
         let low = format!("lower({})", quote_str(needle));
         let any: Vec<String> = schema
@@ -645,10 +660,11 @@ impl View {
         if any.is_empty() {
             return String::new();
         }
+        let dir = if descending { " DESC" } else { "" };
         format!(
             "SELECT {from_row} + off AS off FROM (\
                SELECT row_number() OVER () - 1 AS off, * FROM ({} LIMIT {scan_rows} OFFSET {from_row})\
-             ) WHERE {} ORDER BY off LIMIT {limit}",
+             ) WHERE {} ORDER BY off{dir} LIMIT {limit}",
             self.select("*"),
             any.join(" OR ")
         )
@@ -745,7 +761,7 @@ mod tests {
             ],
         };
         let searched = |needle: &str| -> Vec<&str> {
-            let sql = View::default().search_sql(&s, needle, 0, 100, 10);
+            let sql = View::default().search_sql(&s, needle, 0, 100, 10, false);
             ["id", "name", "flag", "at", "span"]
                 .into_iter()
                 .filter(|c| sql.contains(&format!("\"{c}\"")))
@@ -856,11 +872,11 @@ mod tests {
         };
         assert_eq!(
             v.select("*"),
-            "SELECT * FROM src_ord AS q WHERE (amount > 100) ORDER BY \"amount\" DESC, \"id\" ASC, \"__peruse_row_order\""
+            "SELECT * FROM src_ord AS q WHERE (amount > 100\n) ORDER BY \"amount\" DESC, \"id\" ASC, \"__peruse_row_order\""
         );
         assert!(!v.is_unfiltered_source());
         // A count and a statistic do not sort, so they read `src`.
-        assert_eq!(v.count_sql(), "SELECT count(*) FROM src AS q WHERE (amount > 100)");
+        assert_eq!(v.count_sql(), "SELECT count(*) FROM src AS q WHERE (amount > 100\n)");
     }
 
     #[test]
@@ -886,7 +902,7 @@ mod tests {
             filter: Some("a = 1".into()),
             sort: vec![SortKey { column: "a".into(), dir: SortDir::Asc }],
         };
-        assert_eq!(v.count_sql(), "SELECT count(*) FROM src AS q WHERE (a = 1)");
+        assert_eq!(v.count_sql(), "SELECT count(*) FROM src AS q WHERE (a = 1\n)");
     }
 
     #[test]
@@ -1057,7 +1073,7 @@ mod tests {
             sort: vec![SortKey { column: "id".into(), dir: SortDir::Asc }],
         };
         let sql = v.band_sql(&schema().columns, true);
-        assert!(sql.contains("FROM src AS q WHERE (amount > 100)"), "got {sql}");
+        assert!(sql.contains("FROM src AS q WHERE (amount > 100\n)"), "got {sql}");
     }
 
     #[test]
@@ -1094,7 +1110,7 @@ mod tests {
     fn search_treats_a_wildcard_as_a_plain_character() {
         // The test uses contains() and not LIKE, so `%` and `_` need no escape
         // character. A search for "50%_off" looks for those seven characters.
-        let sql = View::default().search_sql(&schema(), "50%_off", 0, 1000, 10);
+        let sql = View::default().search_sql(&schema(), "50%_off", 0, 1000, 10, false);
         assert!(sql.contains("lower('50%_off')"), "got {sql}");
         assert!(!sql.contains("ESCAPE"), "no pattern, so no escape: {sql}");
         assert!(!sql.contains("\\%"), "the needle must not be escaped: {sql}");
@@ -1102,7 +1118,7 @@ mod tests {
 
     #[test]
     fn search_quotes_a_needle_that_holds_a_quotation_mark() {
-        let sql = View::default().search_sql(&schema(), "o'brien", 0, 1000, 10);
+        let sql = View::default().search_sql(&schema(), "o'brien", 0, 1000, 10, false);
         assert!(sql.contains("lower('o''brien')"), "got {sql}");
     }
 
@@ -1110,7 +1126,7 @@ mod tests {
     fn search_lowers_both_sides_of_the_test() {
         // The database must fold the case of the needle and of the value with
         // the same rule. It therefore calls lower() on both.
-        let sql = View::default().search_sql(&schema(), "Carol", 0, 1000, 10);
+        let sql = View::default().search_sql(&schema(), "Carol", 0, 1000, 10, false);
         assert!(
             sql.contains("contains(lower(CAST(\"name\" AS VARCHAR)), lower('Carol'))"),
             "got {sql}"
@@ -1119,9 +1135,28 @@ mod tests {
 
     #[test]
     fn search_bounds_its_scan_and_rebases_offsets() {
-        let sql = View::default().search_sql(&schema(), "x", 5000, 250, 10);
+        let sql = View::default().search_sql(&schema(), "x", 5000, 250, 10, false);
         assert!(sql.contains("LIMIT 250 OFFSET 5000"), "scan not bounded: {sql}");
         assert!(sql.contains("5000 + off"), "offsets not rebased: {sql}");
+    }
+
+    #[test]
+    fn backward_search_orders_offsets_descending() {
+        let sql = View::default().search_sql(&schema(), "x", 0, 500, 10, true);
+        assert!(sql.contains("ORDER BY off DESC LIMIT 10"), "got {sql}");
+    }
+
+    #[test]
+    fn a_filter_ending_with_a_line_comment_still_closes_the_condition() {
+        let v = View {
+            base: Base::Source,
+            filter: Some("amount > 100 -- trailing comment".into()),
+            sort: vec![SortKey { column: "id".into(), dir: SortDir::Asc }],
+        };
+        let sql = v.count_sql();
+        assert!(sql.ends_with("-- trailing comment\n)"), "got {sql}");
+        let sel = v.select("*");
+        assert!(sel.contains("-- trailing comment\n) ORDER BY"), "got {sel}");
     }
 
     #[test]
@@ -1129,7 +1164,7 @@ mod tests {
         // Each searched column goes through CAST(... AS VARCHAR). The cast is
         // free for a VARCHAR column and necessary for a type such as UUID that
         // the family reads as text but that lower() does not take.
-        let sql = View::default().search_sql(&schema(), "1", 0, 100, 10);
+        let sql = View::default().search_sql(&schema(), "1", 0, 100, 10, false);
         assert!(
             sql.contains("contains(lower(CAST(\"name\" AS VARCHAR))"),
             "text column is cast: {sql}"
@@ -1151,7 +1186,7 @@ mod tests {
         let s = Schema {
             columns: vec![Column::new("ref", "UUID", true)],
         };
-        let search = View::default().search_sql(&s, "0001", 0, 100, 10);
+        let search = View::default().search_sql(&s, "0001", 0, 100, 10, false);
         assert!(
             search.contains("CAST(\"ref\" AS VARCHAR)"),
             "a UUID must be cast for search: {search}"
@@ -1169,7 +1204,7 @@ mod tests {
             sort: vec![SortKey { column: "id".into(), dir: SortDir::Desc }],
             ..Default::default()
         };
-        let sql = v.search_sql(&schema(), "x", 0, 100, 10);
+        let sql = v.search_sql(&schema(), "x", 0, 100, 10, false);
         assert!(
             sql.contains("ORDER BY \"id\" DESC, \"__peruse_row_order\" LIMIT 100 OFFSET 0"),
             "slice must be taken from the sorted view: {sql}"
@@ -1193,6 +1228,6 @@ mod tests {
         let blobs = Schema {
             columns: vec![Column::new("payload", "BLOB", true)],
         };
-        assert_eq!(View::default().search_sql(&blobs, "x", 0, 100, 10), "");
+        assert_eq!(View::default().search_sql(&blobs, "x", 0, 100, 10, false), "");
     }
 }

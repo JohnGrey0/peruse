@@ -909,7 +909,7 @@ fn a_typed_expression_and_a_built_condition_stand_together() {
     type_text(&mut app, "amount > 5");
     press(&mut app, ratatui::crossterm::event::KeyCode::Enter);
     settle(&mut app, &mut term);
-    assert_eq!(app.view.filter.as_deref(), Some("(amount > 5)"));
+    assert_eq!(app.view.filter.as_deref(), Some("(amount > 5\n)"));
 
     // The expression that the user typed becomes one condition of the list.
     // A quick filter therefore adds to it, and does not replace it.
@@ -918,7 +918,7 @@ fn a_typed_expression_and_a_built_condition_stand_together() {
     settle(&mut app, &mut term);
     assert_eq!(
         app.view.filter.as_deref(),
-        Some("((amount > 5) AND (\"region\" = 'EU'))")
+        Some("((amount > 5\n) AND (\"region\" = 'EU'))")
     );
     // alice, carol and erin are in the EU and have an amount above 5.
     assert!(screen(&term).contains("3 × 4"), "{}", screen(&term));
@@ -1077,7 +1077,7 @@ fn a_filter_on_a_value_inside_a_structure_uses_its_path() {
     press_char(&mut app, '='); // keep the rows with this value
     settle(&mut app, &mut term);
 
-    assert_eq!(app.view.filter.as_deref(), Some("(\"actor\".\"login\" = 'alice')"));
+    assert_eq!(app.view.filter.as_deref(), Some("(\"actor\".\"login\" = 'alice'\n)"));
     assert!(screen(&term).contains("2 × 2"), "{}", screen(&term));
 }
 
@@ -2165,7 +2165,7 @@ fn a_field_of_a_structure_completes_and_the_filter_runs() {
     press(&mut app, ratatui::crossterm::event::KeyCode::Enter);
     settle(&mut app, &mut term);
 
-    assert_eq!(app.view.filter.as_deref(), Some("(actor.login = 'alice')"));
+    assert_eq!(app.view.filter.as_deref(), Some("(actor.login = 'alice'\n)"));
     assert!(screen(&term).contains("1 × 2"), "{}", screen(&term));
 }
 
@@ -3759,7 +3759,7 @@ fn an_old_answer_for_another_cell_does_not_replace_the_inspector() {
 #[test]
 fn an_old_part_of_a_search_does_not_move_the_cursor_of_a_new_one() {
     use peruse_core::Response;
-    let p = write_sample("search-stale", SAMPLE, "csv");
+    let p = write_sample("search-stale-old", SAMPLE, "csv");
     let (mut app, mut term) = open(&p);
     settle(&mut app, &mut term);
 
@@ -4768,7 +4768,7 @@ fn a_very_small_terminal_never_stops_the_program() {
     // A user can make the window as small as the system allows, and a tmux
     // pane can be one row high. Each part of the screen must then draw what
     // fits, and never index outside the frame.
-    let p = write_sample("tiny", SAMPLE, "csv");
+    let p = write_sample("tiny-screen", SAMPLE, "csv");
     let (mut app, mut term) = open(&p);
     app.config.band = Some("detailed".into());
     settle(&mut app, &mut term);

@@ -116,6 +116,9 @@ pub enum Request {
         /// nothing. The caller moves away from the cursor one part at a time.
         scan: u64,
         limit: u32,
+        /// `true` for a backward search, which takes the matches nearest the
+        /// end of the range first.
+        descending: bool,
     },
     /// Read the metadata of the file.
     Meta {
@@ -681,8 +684,8 @@ fn handle(engine: &mut Engine, req: Request, tx: &Sender<Response>) -> Result<()
             Err(e) => fail(tx, epoch, "cell", e),
         },
 
-        Request::Search { epoch, view, schema, needle, from, scan, limit } => {
-            match engine.search(&view, &schema, &needle, from, scan, limit) {
+        Request::Search { epoch, view, schema, needle, from, scan, limit, descending } => {
+            match engine.search(&view, &schema, &needle, from, scan, limit, descending) {
                 Ok(hits) => tx
                     .send(Response::Search { epoch, hits, from, scan })
                     .map_err(|_| ()),

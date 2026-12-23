@@ -201,9 +201,12 @@ impl Term {
     }
 
     /// Builds the SQL for this term. The result is always in parentheses.
+    ///
+    /// A raw term ends with a line break before `)` so a trailing `--`
+    /// comment cannot comment out the closing parenthesis.
     pub fn to_sql(&self) -> String {
         match self {
-            Term::Raw(s) => format!("({})", s.trim()),
+            Term::Raw(s) => format!("({}\n)", s.trim()),
             Term::Cmp {
                 column,
                 kind,
@@ -612,8 +615,17 @@ mod tests {
         f.push(cmp("region", CellKind::Text, Op::Eq, "EU"));
         assert_eq!(
             f.to_sql().unwrap(),
-            "((amount > 100) AND (\"region\" = 'EU'))"
+            "((amount > 100\n) AND (\"region\" = 'EU'))"
         );
+    }
+
+    #[test]
+    fn a_raw_filter_with_a_trailing_line_comment_stays_balanced() {
+        let mut f = FilterSet::from_raw("amount > 100 -- keep high rows");
+        f.push(cmp("region", CellKind::Text, Op::Eq, "EU"));
+        let sql = f.to_sql().unwrap();
+        assert!(sql.contains("-- keep high rows\n) AND"), "got {sql}");
+        assert!(ensure_safe_predicate(&sql).is_ok());
     }
 
     #[test]

@@ -406,8 +406,11 @@ fn push_opt(s: &mut String, key: &str, value: Option<String>) {
 }
 
 /// Puts a value in quotation marks for the TOML file.
+///
+/// The TOML formatter escapes control characters, backslashes and quotation
+/// marks so the output always parses back cleanly.
 fn quote(v: &str) -> String {
-    format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+    toml::Value::String(v.to_string()).to_string()
 }
 
 /// Gives the first line of a message. A message from the TOML library holds
@@ -788,6 +791,19 @@ remote_cache_max_gb = 2",
         .unwrap();
         assert_eq!(c.local_copy_policy(), Policy::Always);
         assert_eq!((c.local_copy_min_mb, c.local_copy_max_gb), (Some(8), Some(2)));
+    }
+
+    #[test]
+    fn to_toml_escapes_control_characters_and_round_trips() {
+        let cfg = Config {
+            theme: Some("my\ntheme\t\"1\"\r\\path".into()),
+            recent: vec!["/tmp/a\nb.csv".into(), "/tmp/c\0d.csv".into()],
+            ..Default::default()
+        };
+        let text = cfg.to_toml();
+        let back: Config = toml::from_str(&text).unwrap_or_else(|e| panic!("{e}:\n{text}"));
+        assert_eq!(back.theme, cfg.theme);
+        assert_eq!(back.recent, cfg.recent);
     }
 
     #[test]

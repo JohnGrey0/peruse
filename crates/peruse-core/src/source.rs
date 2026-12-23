@@ -462,18 +462,28 @@ pub fn tidy_path(p: &Path) -> String {
 /// path, so each such entry would go away in silence. The function repairs
 /// it, and a user keeps the list that they built.
 pub fn untidy_path(text: &str) -> PathBuf {
-    if cfg!(windows)
-        && let Some(rest) = text.strip_prefix("//?/")
-    {
-        return PathBuf::from(rest);
+    if cfg!(windows) {
+        if let Some(rest) = text.strip_prefix("//?/UNC/") {
+            return PathBuf::from(format!("//{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix("//?/") {
+            return PathBuf::from(rest);
+        }
     }
     PathBuf::from(text)
 }
 
 /// Gives `true` when the text is a glob pattern. Peruse must then expand the
 /// pattern, and it must not open the text as one path.
+///
+/// On Windows, a verbatim path starts with `\\?\` or `//?/`. That `?` is part
+/// of the prefix and not a wildcard, so the function removes the prefix first.
 pub fn looks_like_glob(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('[')
+    let body = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix("//?/"))
+        .unwrap_or(s);
+    body.contains('*') || body.contains('?') || body.contains('[')
 }
 
 /// Writes a number of bytes with a unit, such as `1.50 KB`.
@@ -769,6 +779,10 @@ mod tests {
                 untidy_path("//?/C:/data/a.csv"),
                 PathBuf::from("C:/data/a.csv")
             );
+            assert_eq!(
+                untidy_path("//?/UNC/host/share/a.csv"),
+                PathBuf::from("//host/share/a.csv")
+            );
             assert_eq!(untidy_path("C:/data/a.csv"), PathBuf::from("C:/data/a.csv"));
         }
         assert_eq!(untidy_path("/data/a.csv"), PathBuf::from("/data/a.csv"));
@@ -787,6 +801,10 @@ mod tests {
         assert!(looks_like_glob("data/*.parquet"));
         assert!(looks_like_glob("part-[0-9].csv"));
         assert!(!looks_like_glob("plain.csv"));
+        assert!(!looks_like_glob(r"\\?\C:\data\plain.csv"));
+        assert!(!looks_like_glob(r"\\?\UNC\host\share\plain.csv"));
+        assert!(!looks_like_glob("//?/C:/data/plain.csv"));
+        assert!(looks_like_glob(r"\\?\C:\data\*.parquet"));
     }
 
     #[test]

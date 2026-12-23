@@ -86,7 +86,11 @@ pub fn draw(f: &mut Frame, app: &mut App, depth: Depth) {
     let mut overlay_cursor = None;
     let overlay = match app.mode {
         Mode::Help => Some(overlays::draw_help(f.buffer_mut(), area, app, &p)),
-        Mode::Palette => Some(overlays::draw_palette(f.buffer_mut(), area, app, &p)),
+        Mode::Palette => {
+            let drawn = overlays::draw_palette(f.buffer_mut(), area, app, &p);
+            overlay_cursor = drawn.cursor;
+            Some(drawn.hit)
+        }
         Mode::ThemePicker => Some(overlays::draw_theme_picker(f.buffer_mut(), area, app, &p)),
         Mode::Cell => Some(overlays::draw_cell(f.buffer_mut(), area, app, &p)),
         Mode::Record => {
@@ -113,16 +117,7 @@ pub fn draw(f: &mut Frame, app: &mut App, depth: Depth) {
         return;
     }
 
-    // The palette holds its own prompt inside the overlay. Ask the overlay for
-    // its box, so one calculation gives the box and the cursor. The prompt is
-    // on the row `y + 1`, and its text starts at the column `x + 4`.
-    if app.mode == Mode::Palette {
-        let r = overlays::palette_rect(area);
-        f.set_cursor_position(Position::new(
-            r.x + 4 + app.input.cursor_col() as u16,
-            r.y + 1,
-        ));
-    } else if let Some(pos) = cursor {
+    if let Some(pos) = cursor {
         f.set_cursor_position(pos);
     }
 

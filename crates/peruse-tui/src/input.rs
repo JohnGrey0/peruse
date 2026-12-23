@@ -34,6 +34,13 @@ pub fn is_altgr(key: &KeyEvent) -> bool {
             .contains(KeyModifiers::CONTROL.union(KeyModifiers::ALT))
 }
 
+/// Gives `true` when the key is Ctrl+C, and not an AltGr character.
+pub fn is_ctrl_c(key: &KeyEvent) -> bool {
+    !is_altgr(key)
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c' | 'C'))
+}
+
 /// What the editor did with a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {

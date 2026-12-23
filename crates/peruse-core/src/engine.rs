@@ -395,12 +395,17 @@ impl CsvSniff {
     }
 }
 
-/// Changes each backslash in a path to a forward slash.
+/// Normalizes a path for DuckDB.
 ///
-/// DuckDB accepts a forward slash on each platform. In a glob pattern, DuckDB
-/// reads a backslash as an escape character and then removes it.
+/// On Windows, `tidy_path` removes the verbatim `\\?\` prefix and changes
+/// backslashes to forward slashes. On other systems, backslashes become
+/// forward slashes so DuckDB does not read them as escapes.
 fn db_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+    if cfg!(windows) {
+        source::tidy_path(p)
+    } else {
+        p.to_string_lossy().replace('\\', "/")
+    }
 }
 
 /// Gives `true` when a compressed JSON file nests deeper than
@@ -615,7 +620,9 @@ impl Engine {
         // A glob names a set of files, and each file of a set becomes rows of
         // one table. Two databases cannot join in that way, and a database is
         // not a file that a table function reads at all.
-        if src.format == Format::DuckDb && (src.is_multi() || source::looks_like_glob(input)) {
+        if src.format == Format::DuckDb
+            && (src.is_multi() || (!Path::new(input).is_file() && source::looks_like_glob(input)))
+        {
             bail!(
                 "{input:?}: Peruse opens one database at a time.\n\
                  Name the database file itself, and choose the table inside it."
@@ -1255,10 +1262,11 @@ impl Engine {
         Ok(to_u64(&v).unwrap_or(0))
     }
 
-    /// Reads one cell in full, for the cell inspector.
+    /// Reads one cell for the cell inspector, capped at
+    /// [`crate::query::MAX_INSPECT_CHARS`].
     ///
-    /// A page holds a short form of a long value. This function gives the
-    /// complete value.
+    /// A page holds a short form of a long value. This function gives the full
+    /// value up to the inspector cap and adds a truncation notice beyond it.
     pub fn cell(&self, view: &View, column: &str, row: u64) -> Result<Option<String>> {
         let sql = match self.sorted_window(view, 1, row)? {
             Some(window) => window.cell_sql(column, 0),
@@ -1267,7 +1275,22 @@ impl Engine {
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         match rows.next()? {
-            Some(r) => Ok(r.get::<_, Option<String>>(0)?),
+            Some(r) => match r.get::<_, Option<String>>(0)? {
+                Some(mut s) if s.chars().count() > crate::query::MAX_INSPECT_CHARS => {
+                    let cut = s
+                        .char_indices()
+                        .nth(crate::query::MAX_INSPECT_CHARS)
+                        .map(|(i, _)| i)
+                        .unwrap_or(s.len());
+                    s.truncate(cut);
+                    s.push_str(&format!(
+                        "\n\n[truncated at {} chars]",
+                        source::human_count(crate::query::MAX_INSPECT_CHARS as u64)
+                    ));
+                    Ok(Some(s))
+                }
+                other => Ok(other),
+            },
             None => Ok(None),
         }
     }
@@ -1331,9 +1354,12 @@ impl Engine {
     /// Finds the rows that contain `needle` in one column or more.
     ///
     /// The scan starts at the row `from_row` and examines `scan_rows` rows.
-    /// The function gives the offset of each row that matches, and it gives
-    /// `limit` offsets at the most. For the reason that the scan has a limit,
-    /// refer to [`View::search_sql`].
+    /// The function gives the offset of each row that matches in ascending
+    /// order, and it gives `limit` offsets at the most. With `descending`, it
+    /// takes the last `limit` matches in the range, nearest the end, and
+    /// reverses them back to ascending order. For the reason that the scan has
+    /// a limit, refer to [`View::search_sql`].
+    #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
         view: &View,
@@ -1342,11 +1368,12 @@ impl Engine {
         from_row: u64,
         scan_rows: u64,
         limit: u32,
+        descending: bool,
     ) -> Result<Vec<u64>> {
         if limit == 0 || scan_rows == 0 {
             return Ok(Vec::new());
         }
-        // Read a small window in front of the cursor first.
+        // Read a small window near the cursor first.
         //
         // The statement holds `ORDER BY off`, because the caller needs the
         // matches in the order of the view. The database must therefore read
@@ -1354,9 +1381,9 @@ impl Engine {
         // search over 250,000 rows costs 90 milliseconds.
         //
         // A match near the cursor is the usual case. With a window of a few
-        // thousand rows in front, that search costs 2 milliseconds. A window
-        // that fills the limit answers the request, and the remainder stays
-        // unread.
+        // thousand rows near the cursor, that search costs 2 milliseconds. A
+        // window that fills the limit answers the request, and the remainder
+        // stays unread.
         //
         // A window that does not fill the limit costs a scan of the window. The
         // remainder is then one more statement, so a search that finds nothing
@@ -1377,7 +1404,12 @@ impl Engine {
         while done < scan_rows && out.len() < limit as usize {
             let take = window.min(scan_rows - done);
             let need = limit - out.len() as u32;
-            let sql = sorted.search_sql(schema, needle, from_row + done, take, need);
+            let start = if descending {
+                from_row + scan_rows - done - take
+            } else {
+                from_row + done
+            };
+            let sql = sorted.search_sql(schema, needle, start, take, need, descending);
             if sql.is_empty() {
                 // No column of the view holds text that a search can read.
                 return Ok(Vec::new());
@@ -1390,8 +1422,11 @@ impl Engine {
                 }
             }
             done += take;
-            // The window in front is small. The remainder is one statement.
+            // The window near the cursor is small. The remainder is one statement.
             window = scan_rows - done;
+        }
+        if descending {
+            out.reverse();
         }
         Ok(out)
     }
@@ -2114,7 +2149,7 @@ fn configure(conn: &Connection, opts: &OpenOptions) -> Result<PathBuf> {
          SET enable_progress_bar = false;\n\
          SET preserve_insertion_order = true;\n\
          SET temp_directory = {};\n",
-        quote_str(&tmp.to_string_lossy().replace('\\', "/"))
+        quote_str(&db_path(&tmp))
     );
     if let Some(limit) = &opts.memory_limit {
         setup.push_str(&format!("SET memory_limit = {};\n", quote_str(limit)));
@@ -2374,10 +2409,12 @@ fn process_alive(pid: u32) -> bool {
 /// pattern.
 fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
     let literal = PathBuf::from(input);
+    // Check for a real file first, so a file name with brackets such as
+    // `report[1].csv` opens directly instead of running as a glob pattern.
+    if literal.is_file() {
+        return Ok(vec![literal]);
+    }
     if !source::looks_like_glob(input) {
-        if literal.is_file() {
-            return Ok(vec![literal]);
-        }
         if literal.is_dir() {
             bail!(
                 "{input:?} is a directory — point at a file, or use a glob like {input}/*.parquet"
@@ -2386,7 +2423,7 @@ fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
         bail!("{input:?} not found");
     }
 
-    let pattern = input.replace('\\', "/");
+    let pattern = db_path(Path::new(input));
     let mut stmt = conn.prepare("SELECT file FROM glob(?)")?;
     let mut rows = stmt.query([&pattern])?;
     let mut files = Vec::new();
@@ -3265,15 +3302,15 @@ mod tests {
         let view = View::default();
         let schema = e.describe(&view).unwrap();
 
-        let hits = e.search(&view, &schema, "carol", 0, 1000, 10).unwrap();
+        let hits = e.search(&view, &schema, "carol", 0, 1000, 10, false).unwrap();
         assert_eq!(hits, vec![2]);
         // The offset must select the same row when the pager reads it.
         let page = e.page(&view, &schema, 1, hits[0]).unwrap();
         assert_eq!(page.cell(0, 1), Some("carol"));
 
-        assert!(e.search(&view, &schema, "nobody", 0, 1000, 10).unwrap().is_empty());
+        assert!(e.search(&view, &schema, "nobody", 0, 1000, 10, false).unwrap().is_empty());
         // The search ignores the case of the letters.
-        assert_eq!(e.search(&view, &schema, "ALICE", 0, 1000, 10).unwrap(), vec![0]);
+        assert_eq!(e.search(&view, &schema, "ALICE", 0, 1000, 10, false).unwrap(), vec![0]);
     }
 
     #[test]
@@ -3289,7 +3326,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let hits = e.search(&view, &schema, "alice", 0, 1000, 10).unwrap();
+        let hits = e.search(&view, &schema, "alice", 0, 1000, 10, false).unwrap();
         assert_eq!(hits, vec![2], "alice is last when id descends");
         let page = e.page(&view, &schema, 1, hits[0]).unwrap();
         assert_eq!(page.cell(0, 1), Some("alice"));
@@ -4036,28 +4073,33 @@ mod tests {
         let schema = e.describe(&view).unwrap();
 
         // The first match is inside the window, and the other three are not.
-        let hits = e.search(&view, &schema, "needle", 0, 20_000, 10).unwrap();
+        let hits = e.search(&view, &schema, "needle", 0, 20_000, 10, false).unwrap();
         assert_eq!(hits, vec![4_999, 9_999, 14_999, 19_999]);
 
         // A limit that the window fills must not read the remainder, and it must
         // still give the first match.
-        let hits = e.search(&view, &schema, "needle", 0, 20_000, 1).unwrap();
+        let hits = e.search(&view, &schema, "needle", 0, 20_000, 1, false).unwrap();
         assert_eq!(hits, vec![4_999]);
 
         // A limit that the window does not fill takes matches from both parts,
         // in order, and it stops at the limit.
-        let hits = e.search(&view, &schema, "needle", 0, 20_000, 3).unwrap();
+        let hits = e.search(&view, &schema, "needle", 0, 20_000, 3, false).unwrap();
         assert_eq!(hits, vec![4_999, 9_999, 14_999]);
 
+        // Backward search takes the matches nearest the end of the range and
+        // returns them in ascending order.
+        let hits = e.search(&view, &schema, "needle", 0, 20_000, 2, true).unwrap();
+        assert_eq!(hits, vec![14_999, 19_999]);
+
         // A part that starts after the first match rebases the offsets.
-        let hits = e.search(&view, &schema, "needle", 10_000, 10_000, 10).unwrap();
+        let hits = e.search(&view, &schema, "needle", 10_000, 10_000, 10, false).unwrap();
         assert_eq!(hits, vec![14_999, 19_999]);
 
         // A needle that no row holds reads every row of the part and finds none.
-        assert!(e.search(&view, &schema, "nothing", 0, 20_000, 10).unwrap().is_empty());
+        assert!(e.search(&view, &schema, "nothing", 0, 20_000, 10, false).unwrap().is_empty());
 
         // A limit of zero rows asks for nothing.
-        assert!(e.search(&view, &schema, "needle", 0, 20_000, 0).unwrap().is_empty());
+        assert!(e.search(&view, &schema, "needle", 0, 20_000, 0, false).unwrap().is_empty());
     }
 
     #[test]
@@ -4080,7 +4122,7 @@ mod tests {
             ..Default::default()
         };
         let schema = e.describe(&View::default()).unwrap();
-        let hits = e.search(&view, &schema, "needle", 0, 20_000, 10).unwrap();
+        let hits = e.search(&view, &schema, "needle", 0, 20_000, 10, false).unwrap();
         // With the identifiers in falling order, row 19,999 comes first.
         assert_eq!(hits, vec![0, 5_000, 10_000, 15_000]);
         // The offset must select a row that matches.
@@ -4097,8 +4139,8 @@ mod tests {
         let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
         let view = View::default();
         let schema = e.describe(&view).unwrap();
-        assert_eq!(e.search(&view, &schema, "50%", 0, 100, 10).unwrap(), vec![0]);
-        assert_eq!(e.search(&view, &schema, "sale_", 0, 100, 10).unwrap(), vec![2]);
+        assert_eq!(e.search(&view, &schema, "50%", 0, 100, 10, false).unwrap(), vec![0]);
+        assert_eq!(e.search(&view, &schema, "sale_", 0, 100, 10, false).unwrap(), vec![2]);
     }
 
     #[test]
@@ -5377,7 +5419,7 @@ mod tests {
         assert_eq!(e.cell(&view, "id", 2).unwrap().as_deref(), Some("6"));
         let json = e.row_json(&view, &schema, 2).unwrap().unwrap();
         assert!(json.contains("\"id\":6"), "{json}");
-        let hits = e.search(&view, &schema, "99999", 0, 100_000, 10).unwrap();
+        let hits = e.search(&view, &schema, "99999", 0, 100_000, 10, false).unwrap();
         let page = e.page(&view, &schema, 1, hits[0]).unwrap();
         assert_eq!(text_at(&page, 0, 0).as_deref(), Some("99999"));
     }
@@ -5403,7 +5445,7 @@ mod tests {
         assert_eq!(schema.columns[0].sql_type, "UUID");
         let json = e.row_json(&view, &schema, 0).unwrap().unwrap();
         assert!(json.contains("a0eebc99"), "{json}");
-        assert_eq!(e.search(&view, &schema, "6BB9", 0, 10, 10).unwrap(), vec![0]);
+        assert_eq!(e.search(&view, &schema, "6BB9", 0, 10, 10, false).unwrap(), vec![0]);
 
         for sql in [
             "SELECT 12345678901234567890123::BIGNUM AS b",
@@ -5415,7 +5457,7 @@ mod tests {
             };
             let schema = e.describe(&view).unwrap();
             assert!(e.row_json(&view, &schema, 0).unwrap().is_some(), "{sql}");
-            assert!(e.search(&view, &schema, "zz", 0, 10, 10).is_ok(), "{sql}");
+            assert!(e.search(&view, &schema, "zz", 0, 10, 10, false).is_ok(), "{sql}");
         }
     }
 
@@ -5494,6 +5536,56 @@ mod tests {
             .to_string();
         assert!(err.contains("b.json"), "the message names the deep file: {err}");
         assert!(err.contains("nests deeper"), "{err}");
+    }
+
+    #[test]
+    fn verbatim_windows_paths_and_bracketed_filenames_open_cleanly() {
+        let d = tmpdir("verbatim-bracket");
+        let p = write_csv(&d, "report[1].csv", SAMPLE);
+        // Open directly with brackets in the filename.
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+        assert_eq!(e.count(&View::default()).unwrap(), 3);
+        drop(e);
+
+        // Open through a canonicalized path (which uses `\\?\` on Windows).
+        let canon = std::fs::canonicalize(&p).unwrap();
+        let e = Engine::open(canon.to_str().unwrap(), &OpenOptions::default()).unwrap();
+        assert_eq!(e.count(&View::default()).unwrap(), 3);
+    }
+
+    #[test]
+    fn filter_with_trailing_line_comment_executes_in_duckdb() {
+        let d = tmpdir("filter-comment");
+        let p = write_csv(&d, "s.csv", SAMPLE);
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+        let view = View {
+            filter: Some("id >= 2 -- keep last two rows".into()),
+            sort: vec![crate::query::SortKey {
+                column: "id".into(),
+                dir: crate::query::SortDir::Desc,
+            }],
+            ..Default::default()
+        };
+        let schema = e.describe(&view).unwrap();
+        assert_eq!(e.count(&view).unwrap(), 2);
+        let page = e.page(&view, &schema, 10, 0).unwrap();
+        assert_eq!(page.nrows, 2);
+        assert_eq!(page.cell(0, 1), Some("carol"));
+    }
+
+    #[test]
+    fn cell_inspector_caps_huge_values_with_a_truncation_notice() {
+        let d = tmpdir("cell-cap");
+        let p = write_csv(&d, "s.csv", "a\n1\n");
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+        let over = crate::query::MAX_INSPECT_CHARS + 50;
+        let view = View {
+            base: crate::query::Base::Sql(format!("SELECT repeat('a', {over}) AS big")),
+            ..Default::default()
+        };
+        let got = e.cell(&view, "big", 0).unwrap().unwrap();
+        assert!(got.contains("[truncated at "), "missing notice: len={}", got.len());
+        assert!(got.starts_with("aaaa"));
     }
 
 }

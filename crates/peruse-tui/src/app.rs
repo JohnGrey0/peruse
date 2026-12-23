@@ -826,6 +826,14 @@ struct ViewStep {
 /// from growing without an end.
 const MAX_HISTORY: usize = 100;
 
+/// Cached wrapped lines for the cell inspector.
+pub struct CellWrap {
+    pub epoch: u64,
+    pub width: u16,
+    pub len: usize,
+    pub lines: Vec<String>,
+}
+
 /// The complete state of the application.
 pub struct App {
     /// The handle to the engine thread.
@@ -1033,6 +1041,10 @@ pub struct App {
     stats_error: bool,
     /// The complete value in the cell inspector.
     pub cell_value: Option<String>,
+    /// Counter bumped whenever `cell_value` changes, to key the wrap cache.
+    pub cell_epoch: u64,
+    /// Cached wrapped lines for the cell inspector.
+    pub cell_wrap: std::cell::RefCell<Option<CellWrap>>,
     /// The first line that the cell inspector draws.
     pub cell_scroll: u16,
     /// `true` when the record view opened the cell inspector. The key `Esc`
@@ -1230,6 +1242,8 @@ impl App {
             band_error: false,
             stats_error: false,
             cell_value: None,
+            cell_epoch: 0,
+            cell_wrap: std::cell::RefCell::new(None),
             cell_scroll: 0,
             cell_from_record: false,
             cell_title: None,
@@ -1987,6 +2001,7 @@ impl App {
                 }
                 self.cell_asked = None;
                 self.cell_value = Some(value.unwrap_or_else(|| "NULL".into()));
+                self.cell_epoch = self.cell_epoch.wrapping_add(1);
                 self.cell_scroll = 0;
             }
             Response::Configured { threads, memory_limit, .. } => {
@@ -2222,9 +2237,10 @@ impl App {
     /// stops the search inside one.
     fn request_scan_chunk(&mut self) {
         let Some(s) = self.scan.as_mut() else { return };
+        let forward = s.forward;
         let chunk = s.chunk;
         s.chunk = (s.chunk * 2).min(SEARCH_CHUNK_MAX);
-        let (from, len) = if s.forward {
+        let (from, len) = if forward {
             let from = if s.next >= s.total { 0 } else { s.next };
             let len = chunk.min(s.total.saturating_sub(from)).max(1);
             s.next = from + len;
@@ -2247,6 +2263,7 @@ impl App {
             from,
             scan: len,
             limit: SEARCH_HITS,
+            descending: !forward,
         });
     }
 
@@ -2309,6 +2326,12 @@ impl App {
         // A key is the way back after a page request that failed. Refer to
         // `App::rows_error`.
         self.rows_error = false;
+        if !matches!(self.mode, Mode::Normal | Mode::Prompt(_))
+            && crate::input::is_ctrl_c(key)
+        {
+            self.close_overlay();
+            return;
+        }
         match self.mode {
             Mode::Prompt(kind) => self.prompt_key(kind, key),
             Mode::Help => self.overlay_key(key, |app, d| {
@@ -2461,6 +2484,11 @@ impl App {
             Mode::Settings => {
                 self.settings_editing = false;
                 self.mode = Mode::Normal;
+            }
+            Mode::FilterBuild => self.cancel_builder(),
+            Mode::Record => {
+                self.record_finding = false;
+                self.close_record();
             }
             _ => self.mode = Mode::Normal,
         }
@@ -3229,7 +3257,11 @@ impl App {
                 // filter and the sort before it reads the answer, so `e` and then
                 // Enter would throw away the filter that the user is looking at.
                 // Keep the prompt open instead, and say what is missing.
-                if trimmed.ends_with("WHERE") || trimmed.ends_with("where") {
+                if trimmed
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("WHERE"))
+                {
                     self.prompt_error =
                         Some("write a condition after WHERE, or press Esc".into());
                     return;
@@ -3674,6 +3706,7 @@ impl App {
         // engine cannot read it again. The tree holds the complete value
         // already, and the inspector takes it as it is.
         self.cell_value = Some(v);
+        self.cell_epoch = self.cell_epoch.wrapping_add(1);
         self.cell_scroll = 0;
         self.cell_asked = None;
         self.cell_from_record = true;
@@ -3964,6 +3997,13 @@ impl App {
             Setting::Theme => {
                 if empty {
                     self.config.theme = None;
+                    let (theme, _) = self.config.theme_or_default();
+                    self.theme_idx = self
+                        .themes
+                        .iter()
+                        .position(|x| x.name == theme.name)
+                        .unwrap_or(0);
+                    self.theme = theme;
                 } else {
                     // Apply the theme at once, so the user sees the result.
                     match peruse_core::theme::resolve(t) {
@@ -4115,7 +4155,7 @@ impl App {
             }
         }
         self.settings_editing = false;
-        self.apply_engine_settings();
+        self.apply_engine_settings(s);
         // Keep the change at once. A user who changes a setting means it, and
         // a second key to keep it is one that the user forgets to press.
         let kept = match self.save_config() {
@@ -4133,12 +4173,32 @@ impl App {
     }
 
     /// Sends the settings that DuckDB can change while it runs.
-    fn apply_engine_settings(&mut self) {
-        self.worker.send(Request::Configure {
-            epoch: self.epoch,
-            threads: self.config.threads,
-            memory_limit: self.config.memory_limit_text(),
-        });
+    ///
+    /// When the user clears a setting to its built-in default, send the
+    /// effective default value so DuckDB updates immediately.
+    fn apply_engine_settings(&mut self, s: Setting) {
+        match s {
+            Setting::Threads => {
+                let threads = Some(self.config.threads.unwrap_or(self.resources.cores.max(1)));
+                self.worker.send(Request::Configure {
+                    epoch: self.epoch,
+                    threads,
+                    memory_limit: None,
+                });
+            }
+            Setting::MemoryLimit => {
+                let memory_limit = self
+                    .config
+                    .memory_limit_text()
+                    .or_else(|| self.resources.default_memory_text());
+                self.worker.send(Request::Configure {
+                    epoch: self.epoch,
+                    threads: None,
+                    memory_limit,
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Handles a key in the settings page.
@@ -4176,7 +4236,9 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
                 let s = Setting::ALL[self.settings_sel.min(n - 1)];
                 self.commit_setting(s, "");
-                self.ok(format!("{}: back to the built-in value", s.label()));
+                if self.status.is_none() {
+                    self.ok(format!("{}: back to the built-in value", s.label()));
+                }
             }
             // Take the value that fits this machine.
             KeyCode::Char('m') => {
@@ -4185,12 +4247,16 @@ impl App {
                     Setting::Threads => {
                         let v = self.resources.cores.to_string();
                         self.commit_setting(s, &v);
-                        self.ok(format!("threads: {v}, one for each core"));
+                        if self.status.is_none() {
+                            self.ok(format!("threads: {v}, one for each core"));
+                        }
                     }
                     Setting::MemoryLimit => match self.resources.default_memory_gb() {
                         Some(gb) => {
                             self.commit_setting(s, &gb.to_string());
-                            self.ok(format!("memory limit: {gb} GB, half of this machine"));
+                            if self.status.is_none() {
+                                self.ok(format!("memory limit: {gb} GB, half of this machine"));
+                            }
                         }
                         None => self.error("this system does not report its memory"),
                     },
@@ -4239,7 +4305,8 @@ impl App {
             parts.push("a statement".into());
         }
         if let Some(f) = &self.view.filter {
-            parts.push(format!("filter {}", crate::text::truncate(f, 40)));
+            let flat = f.replace('\n', " ");
+            parts.push(format!("filter {}", crate::text::truncate(&flat, 40)));
         }
         if let Some(k) = self.view.sort.first() {
             parts.push(format!("sort {}{}", k.dir.arrow(), k.column));
@@ -4285,9 +4352,9 @@ impl App {
             // Move it to the list that the key `U` reads instead.
             self.history.pop();
             self.undone.push(current);
-        } else {
-            self.history.push(current);
         }
+        // When going forward, `reload(true)` already pushed `current` onto
+        // `self.history`, so do not push it a second time.
         let where_now = self.view_summary();
         self.ok(format!(
             "{} {where_now}",
@@ -4820,8 +4887,13 @@ impl App {
                     return;
                 };
                 let name = col.name.clone();
+                let alias = if name.eq_ignore_ascii_case("count") {
+                    "rows"
+                } else {
+                    "count"
+                };
                 let stmt = format!(
-                    "SELECT {} , count(*) AS count {} GROUP BY 1 ORDER BY 2 DESC, 1",
+                    "SELECT {} , count(*) AS {alias} {} GROUP BY 1 ORDER BY 2 DESC, 1",
                     peruse_core::query::quote_ident(&name),
                     self.view.scan_from()
                 );
@@ -4924,6 +4996,7 @@ impl App {
                     return;
                 }
                 self.cell_value = self.current_cell_text();
+                self.cell_epoch = self.cell_epoch.wrapping_add(1);
                 self.cell_scroll = 0;
                 self.cell_title = None;
                 self.mode = Mode::Cell;
@@ -5620,6 +5693,158 @@ mod tests {
                 assert!(w >= MIN_COL_WIDTH as usize && w <= MAX_COL_WIDTH as usize);
             }
         }
+    }
+
+    /// Opens a small CSV file in a temporary directory for unit tests.
+    fn test_app(tag: &str, csv: &str) -> (App, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("peruse-app-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.csv");
+        std::fs::write(&path, csv).unwrap();
+        let (worker, opened) = peruse_core::Worker::spawn(
+            path.to_str().unwrap(),
+            peruse_core::OpenOptions::default(),
+        )
+        .unwrap();
+        let mut app = App::new(
+            worker,
+            opened,
+            peruse_core::theme::builtin("peruse-dark").unwrap(),
+            false,
+        );
+        app.config_path = Some(dir.join("config.toml"));
+        (app, dir)
+    }
+
+    #[test]
+    fn redo_does_not_duplicate_entries_on_the_undo_stack() {
+        let (mut app, dir) = test_app("redo-no-dup", "id,name\n1,alice\n2,bob\n");
+        app.set_raw_filter("id = 1");
+        app.reload(true);
+        assert_eq!(app.history.len(), 1);
+
+        // Undo returns to the unfiltered view and moves the filtered view to `undone`.
+        app.run(Cmd::Undo);
+        assert_eq!(app.history.len(), 0);
+        assert_eq!(app.undone.len(), 1);
+        assert!(app.view.filter.is_none());
+
+        // Redo must push the unfiltered view onto `history` once, not twice.
+        app.run(Cmd::Redo);
+        assert_eq!(app.history.len(), 1, "redo duplicated the undo stack");
+        assert_eq!(app.undone.len(), 0);
+        assert!(app.view.filter.is_some());
+
+        // One more undo returns cleanly to the unfiltered view with empty history.
+        app.run(Cmd::Undo);
+        assert_eq!(app.history.len(), 0);
+        assert!(app.view.filter.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_overlay_restores_filter_builder_and_record_state() {
+        let (mut app, dir) = test_app("close-overlay", "id,name\n1,alice\n2,bob\n");
+
+        // Open filter builder, mutate fset, then close via outside click.
+        app.open_builder();
+        app.fset.push(Term::Raw("id = 1".into()));
+        app.prompt_error = Some("bad".into());
+        app.close_overlay();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.fset.conditions.is_empty(), "unsaved filter must be reverted");
+        assert!(app.prompt_error.is_none());
+
+        // Simulate Record View with find box active, then close via outside click.
+        app.mode = Mode::Record;
+        app.record_finding = true;
+        app.close_overlay();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.record_finding, "record_finding must clear on close_overlay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_c_closes_overlays_without_triggering_letter_commands() {
+        let (mut app, dir) = test_app("ctrl-c-overlay", "id,name\n1,alice\n2,bob\n");
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        // In FilterBuild list, Ctrl+C must cancel the builder instead of clearing `fset`.
+        app.set_raw_filter("id = 1");
+        app.open_builder();
+        assert_eq!(app.build, Build::List);
+        app.on_key(&ctrl_c);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.fset.conditions.len(), 1);
+
+        // In Palette, Ctrl+C closes the palette cleanly.
+        app.run(Cmd::Palette);
+        assert_eq!(app.mode, Mode::Palette);
+        app.on_key(&ctrl_c);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // In Help, Ctrl+C closes help cleanly.
+        app.run(Cmd::Help);
+        assert_eq!(app.mode, Mode::Help);
+        app.on_key(&ctrl_c);
+        assert_eq!(app.mode, Mode::Normal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn value_counts_avoids_duplicate_count_column_name() {
+        let (mut app, dir) = test_app("value-counts-col", "count,name\n1,a\n1,b\n2,c\n");
+        app.cursor_col = 0;
+        app.run(Cmd::ValueCounts);
+        match &app.view.base {
+            Base::Sql(sql) => {
+                assert!(sql.contains("AS rows"), "expected non-colliding alias: {sql}");
+            }
+            other => panic!("expected Base::Sql, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_prompt_checks_whole_trailing_where_token() {
+        let (mut app, dir) = test_app("sql-where-token", "id,somewhere\n1,10\n");
+
+        // Mixed-case trailing WHERE must stay in prompt with error.
+        app.open_prompt(PromptKind::Sql);
+        app.input.set("SELECT * FROM src Where");
+        app.submit_prompt(PromptKind::Sql);
+        assert_eq!(app.mode, Mode::Prompt(PromptKind::Sql));
+        assert!(app.prompt_error.is_some());
+
+        // Column name ending in `where` must be accepted as valid SQL.
+        app.input.set("SELECT somewhere FROM src");
+        app.submit_prompt(PromptKind::Sql);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.prompt_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_reset_updates_theme_live_and_preserves_save_errors() {
+        let (mut app, dir) = test_app("settings-reset", "id\n1\n");
+        let cfg = dir.join("config.toml");
+
+        // Switch theme to nord, then press `d` on Theme to reset live.
+        app.open_settings();
+        app.commit_setting(Setting::Theme, "nord");
+        assert_eq!(app.theme.name, "nord");
+        app.settings_sel = 0; // Setting::Theme
+        app.on_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.theme.name, "peruse-dark");
+        assert!(app.config.theme.is_none());
+
+        // Corrupt config file so saving fails; pressing `d` must not hide the error.
+        std::fs::write(&cfg, "thheme = \"nord\"\n").unwrap();
+        app.on_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let status = app.status.as_ref().expect("save error must remain visible");
+        assert_eq!(status.kind, StatusKind::Error);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

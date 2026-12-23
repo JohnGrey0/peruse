@@ -42,7 +42,7 @@ use crate::colors::Depth;
 #[command(
     name = "peruse",
     version,
-    about = "A fast, read-only viewer for Parquet, CSV, TSV, JSON and Arrow files and DuckDB databases.",
+    about = "A fast, read-only viewer for Parquet, CSV, TSV and JSON files and DuckDB databases.",
     after_help = "Peruse never writes to your data. Press ? inside for keys.\n\n\
                   FORMATS:\n  \
                   parquet (.parquet .parq .pq)   csv (.csv .tsv .tab .psv)\n  \
@@ -365,9 +365,9 @@ fn run_main() -> Result<()> {
 
     // Remember the file, so that the chooser can offer it at the next start.
     // The list holds the full path: a name by itself does not say which file
-    // it is. A glob is not a file, and it does not go into the list.
+    // it is. Check for a real file first so a bracketed name is remembered.
     let mut config = config;
-    if !peruse_core::source::looks_like_glob(&file)
+    if (std::path::Path::new(&file).is_file() || !peruse_core::source::looks_like_glob(&file))
         && let Ok(full) = std::fs::canonicalize(&file)
     {
         remember_recent(
@@ -468,13 +468,13 @@ fn pick_table(
     opts: &OpenOptions,
     theme: &peruse_core::Theme,
 ) -> Result<Picked> {
-    use peruse_core::source::{detect, looks_like_glob, Format};
+    use peruse_core::source::{detect, Format};
 
-    // A glob, a directory and a path that is not there all get their message
-    // from the engine, which says what to do about each of them.
+    // Check for a real file directly, so a database name with brackets such as
+    // `shop[1].duckdb` still opens the table picker. A glob or a missing path
+    // fails `is_file()` and gets its message from the engine.
     let path = std::path::Path::new(file);
     if opts.table.is_some()
-        || looks_like_glob(file)
         || !path.is_file()
         || detect(path).0 != Format::DuckDb
     {
@@ -777,6 +777,56 @@ mod tests {
         assert_eq!(ddl_name(None, None, "yellow.parquet"), "yellow");
         // A name that a database rejects is no use.
         assert_eq!(ddl_name(None, None, "2024-sales.csv"), "t_2024_sales");
+    }
+
+    #[test]
+    fn dynamodb_ddl_output_is_strict_valid_json() {
+        use peruse_core::ddl::{render, ColumnProfile, Dialect, TableProfile};
+        use peruse_core::model::CellKind;
+
+        let p = TableProfile {
+            table: "trips\"1\\a".into(),
+            rows: 10,
+            columns: vec![
+                ColumnProfile {
+                    name: "id".into(),
+                    sql_type: "BIGINT".into(),
+                    kind: CellKind::Number,
+                    nulls: 0,
+                    distinct: 10,
+                    max_len: None,
+                },
+                ColumnProfile {
+                    name: "ts\n1".into(),
+                    sql_type: "TIMESTAMP".into(),
+                    kind: CellKind::Temporal,
+                    nulls: 0,
+                    distinct: 10,
+                    max_len: None,
+                },
+            ],
+            key: vec![0],
+            key_is_exact: true,
+        };
+        let out = render(&p, Dialect::DynamoDb);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{out}"));
+        assert_eq!(parsed["TableName"], "trips\"1\\a");
+        assert_eq!(parsed["KeySchema"][0]["AttributeName"], "id");
+        assert_eq!(parsed["KeySchema"][1]["AttributeName"], "ts\n1");
+
+        // An empty table also emits strict valid JSON.
+        let empty = TableProfile {
+            table: "empty".into(),
+            rows: 0,
+            columns: Vec::new(),
+            key: Vec::new(),
+            key_is_exact: true,
+        };
+        let out = render(&empty, Dialect::DynamoDb);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{out}"));
+        assert_eq!(parsed["TableName"], "empty");
     }
 
     #[test]

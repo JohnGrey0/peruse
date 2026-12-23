@@ -14,6 +14,7 @@
 //! grid in the same way. The two lists share the keys, the find box and the
 //! drawing: only the entries differ. Refer to [`Browser::of_database`].
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -64,21 +65,44 @@ pub struct Entry {
     pub table: Option<DbTable>,
 }
 
-/// One line of the list. A heading is a line that the cursor goes past.
+/// One line of the list, referencing an entry by index instead of cloning it.
 #[derive(Clone, Debug)]
-enum Row {
+enum RowRef {
     Heading(String),
-    Item(Entry),
+    Recent(usize),
+    Parent,
+    Entry(usize),
+}
+
+/// Cached filtered rows for the chooser.
+///
+/// The cache rebuilds only when the directory, the find text, or `all_files`
+/// changes, so moving the cursor and drawing frames clone no entries.
+#[derive(Clone, Debug, Default)]
+struct RowCache {
+    valid: bool,
+    dir_gen: u64,
+    query: String,
+    all_files: bool,
+    rows: Vec<RowRef>,
+    /// Index in `rows` of each selectable item, in display order.
+    item_rows: Vec<usize>,
 }
 
 /// The state of the chooser.
 pub struct Browser {
     /// The directory that the list shows.
     pub dir: PathBuf,
+    /// Counter bumped whenever `dir` or `entries` changes, to invalidate `cache`.
+    dir_gen: u64,
+    /// Cached parent `..` entry for `dir`, if `dir` has a parent.
+    parent_entry: Option<Entry>,
     /// The files that the user opened before.
     recent: Vec<Entry>,
     /// Each entry of the directory, before the find box removes any.
     entries: Vec<Entry>,
+    /// Cached filtered row indices.
+    cache: RefCell<RowCache>,
     /// The selected line.
     pub sel: usize,
     /// The text of the find box.
@@ -124,8 +148,11 @@ impl Browser {
             .collect();
         let mut b = Browser {
             dir,
+            dir_gen: 0,
+            parent_entry: None,
             recent,
             entries: Vec::new(),
+            cache: RefCell::new(RowCache::default()),
             sel: 0,
             find: LineInput::default(),
             finding: false,
@@ -167,8 +194,11 @@ impl Browser {
             .collect();
         Browser {
             dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            dir_gen: 1,
+            parent_entry: None,
             recent: Vec::new(),
             entries,
+            cache: RefCell::new(RowCache::default()),
             sel: 0,
             find: LineInput::default(),
             finding: false,
@@ -195,6 +225,17 @@ impl Browser {
     fn read_dir(&mut self) {
         self.entries.clear();
         self.error = None;
+        self.dir_gen = self.dir_gen.wrapping_add(1);
+        self.parent_entry = self.dir.parent().map(|p| Entry {
+            path: p.to_path_buf(),
+            name: "..".into(),
+            is_dir: true,
+            bytes: 0,
+            modified: None,
+            format: None,
+            is_recent: false,
+            table: None,
+        });
         let read = match std::fs::read_dir(&self.dir) {
             Ok(r) => r,
             Err(e) => {
@@ -237,92 +278,109 @@ impl Browser {
         self.sel = 0;
     }
 
-    /// Gives the lines that the screen draws.
-    ///
-    /// The files that the user opened before come first, and only when the
-    /// find box is empty. A user who types a name looks in this directory.
-    fn rows(&self) -> Vec<Row> {
-        let q = self.find.text().trim().to_lowercase();
-        if self.database.is_some() {
-            return self.table_rows(&q);
+    /// Resolves a row reference to its borrowed entry.
+    fn entry_for(&self, r: &RowRef) -> Option<&Entry> {
+        match r {
+            RowRef::Heading(_) => None,
+            RowRef::Recent(i) => self.recent.get(*i),
+            RowRef::Parent => self.parent_entry.as_ref(),
+            RowRef::Entry(i) => self.entries.get(*i),
         }
-        let mut out = Vec::new();
-
-        if q.is_empty() && !self.recent.is_empty() {
-            out.push(Row::Heading("recent".into()));
-            for e in &self.recent {
-                out.push(Row::Item(e.clone()));
-            }
-        }
-
-        let keep: Vec<&Entry> = self
-            .entries
-            .iter()
-            .filter(|e| e.is_dir || self.all_files || e.format.is_some())
-            .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q))
-            .collect();
-
-        if !out.is_empty() {
-            out.push(Row::Heading(short_path(&self.dir)));
-        }
-        // The parent directory is one line, so a user needs no key for it.
-        if self.dir.parent().is_some() && q.is_empty() {
-            out.push(Row::Item(Entry {
-                path: self.dir.parent().unwrap().to_path_buf(),
-                name: "..".into(),
-                is_dir: true,
-                bytes: 0,
-                modified: None,
-                format: None,
-                is_recent: false,
-                table: None,
-            }));
-        }
-        for e in keep {
-            out.push(Row::Item(e.clone()));
-        }
-        out
     }
 
-    /// Gives the lines for the tables of a database.
-    ///
-    /// The tables come first and the views follow, and a heading names each
-    /// group. A view holds no data of its own, so a user who looks for a table
-    /// finds one at the top.
-    fn table_rows(&self, q: &str) -> Vec<Row> {
-        let mut out = Vec::new();
-        for (heading, view) in [("tables", false), ("views", true)] {
-            let keep: Vec<&Entry> = self
-                .entries
-                .iter()
-                .filter(|e| e.table.as_ref().is_some_and(|t| t.is_view == view))
-                .filter(|e| q.is_empty() || e.name.to_lowercase().contains(q))
-                .collect();
-            if keep.is_empty() {
-                continue;
+    /// Rebuilds the cached filtered rows when the directory, find query, or
+    /// `all_files` flag changed.
+    fn ensure_cache(&self) -> std::cell::Ref<'_, RowCache> {
+        let q = self.find.text().trim().to_lowercase();
+        let fresh = {
+            let c = self.cache.borrow();
+            c.valid && c.dir_gen == self.dir_gen && c.all_files == self.all_files && c.query == q
+        };
+        if !fresh {
+            let mut rows = Vec::new();
+            let mut item_rows = Vec::new();
+            if self.database.is_some() {
+                for (heading, view) in [("tables", false), ("views", true)] {
+                    let keep: Vec<usize> = self
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.table.as_ref().is_some_and(|t| t.is_view == view))
+                        .filter(|(_, e)| q.is_empty() || e.name.to_lowercase().contains(&q))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if keep.is_empty() {
+                        continue;
+                    }
+                    rows.push(RowRef::Heading(heading.into()));
+                    for i in keep {
+                        item_rows.push(rows.len());
+                        rows.push(RowRef::Entry(i));
+                    }
+                }
+            } else {
+                if q.is_empty() && !self.recent.is_empty() {
+                    rows.push(RowRef::Heading("recent".into()));
+                    for i in 0..self.recent.len() {
+                        item_rows.push(rows.len());
+                        rows.push(RowRef::Recent(i));
+                    }
+                }
+
+                let keep: Vec<usize> = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.is_dir || self.all_files || e.format.is_some())
+                    .filter(|(_, e)| q.is_empty() || e.name.to_lowercase().contains(&q))
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if !rows.is_empty() {
+                    rows.push(RowRef::Heading(short_path(&self.dir)));
+                }
+                // The parent directory is one line, so a user needs no key for it.
+                if self.parent_entry.is_some() && q.is_empty() {
+                    item_rows.push(rows.len());
+                    rows.push(RowRef::Parent);
+                }
+                for i in keep {
+                    item_rows.push(rows.len());
+                    rows.push(RowRef::Entry(i));
+                }
             }
-            out.push(Row::Heading(heading.into()));
-            for e in keep {
-                out.push(Row::Item(e.clone()));
-            }
+            let mut c = self.cache.borrow_mut();
+            c.valid = true;
+            c.dir_gen = self.dir_gen;
+            c.query = q;
+            c.all_files = self.all_files;
+            c.rows = rows;
+            c.item_rows = item_rows;
         }
-        out
+        self.cache.borrow()
+    }
+
+    /// Gives the number of selectable entries currently shown.
+    fn item_count(&self) -> usize {
+        self.ensure_cache().item_rows.len()
     }
 
     /// Gives the entries that the screen draws, with no heading.
+    #[cfg(test)]
     pub fn items(&self) -> Vec<Entry> {
-        self.rows()
-            .into_iter()
-            .filter_map(|r| match r {
-                Row::Item(e) => Some(e),
-                Row::Heading(_) => None,
-            })
+        let cache = self.ensure_cache();
+        cache
+            .item_rows
+            .iter()
+            .filter_map(|&idx| self.entry_for(&cache.rows[idx]).cloned())
             .collect()
     }
 
     /// Gives the entry under the cursor.
     pub fn selected(&self) -> Option<Entry> {
-        self.items().into_iter().nth(self.sel)
+        let cache = self.ensure_cache();
+        let row_idx = *cache.item_rows.get(self.sel)?;
+        self.entry_for(&cache.rows[row_idx]).cloned()
     }
 
     /// Gives the names in the list, for the ghost completion.
@@ -340,7 +398,7 @@ impl Browser {
 
     /// Moves the cursor.
     fn move_sel(&mut self, delta: i64) {
-        let n = self.items().len();
+        let n = self.item_count();
         if n == 0 {
             return;
         }
@@ -359,9 +417,9 @@ impl Browser {
 
     /// Goes to a directory and reads it.
     fn go_to(&mut self, dir: PathBuf) {
-        // Keep the path short and without `..` inside it, so the title bar
-        // says where the user is.
-        self.dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        // Keep the path short, normalized, and without `..` or `\\?\`.
+        let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+        self.dir = PathBuf::from(peruse_core::source::tidy_path(&canon));
         self.find.clear();
         self.finding = false;
         self.read_dir();
@@ -403,6 +461,11 @@ impl Browser {
             return;
         }
 
+        if crate::input::is_ctrl_c(key) {
+            self.quit = true;
+            return;
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
                 // The find box holds a name. The first Esc clears it.
@@ -419,7 +482,7 @@ impl Browser {
             KeyCode::PageUp => self.move_sel(-10),
             KeyCode::Char('g') | KeyCode::Home => self.sel = 0,
             KeyCode::Char('G') | KeyCode::End => {
-                self.sel = self.items().len().saturating_sub(1);
+                self.sel = self.item_count().saturating_sub(1);
             }
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.open(),
             // The three keys with a condition walk the file system. The list of
@@ -507,7 +570,7 @@ impl Browser {
             self.open();
             return true;
         }
-        if at >= self.items().len() {
+        if at >= self.item_count() {
             return false;
         }
         // The pointer names an entry, so the find box gives up the focus. The
@@ -653,22 +716,36 @@ pub fn draw(f: &mut Frame, b: &mut Browser, theme: &Theme, depth: Depth) -> Opti
         buf.set_stringn(area.x + 1, y, label, lw, p.bold(p.on(t.accent, t.bg)));
         let vx = area.x + 1 + lw as u16;
         let vw = (area.right().saturating_sub(vx)) as usize;
-        buf.set_stringn(
-            vx,
-            y,
-            text::truncate(&b.find.text(), vw),
-            vw,
-            p.on(t.fg, t.bg),
-        );
-        if b.finding {
-            let cx = (vx + b.find.cursor_col() as u16).min(area.right() - 1);
-            cursor = Some(Position::new(cx, y));
+        let query = b.find.text();
+        if b.finding && vw > 0 {
+            let cursor_col = b.find.cursor_col();
+            let skip = text::scroll_start(cursor_col, vw);
+            let cx = vx.saturating_add((cursor_col - skip) as u16);
+            let (shown, blank) = text::drop_cols(&query, skip);
+            let bx = vx.saturating_add(blank as u16);
+            if bx < area.right() {
+                let w = (area.right() - bx) as usize;
+                buf.set_stringn(bx, y, text::truncate(shown, w), w, p.on(t.fg, t.bg));
+            }
+            if skip > 0 && cx > vx {
+                buf.set_stringn(vx, y, "…", 1, p.on(t.dim, t.bg));
+            }
+            let pos = Position::new(cx.min(area.right() - 1), y);
+            cursor = Some(pos);
             if let Some(rest) = b.ghost()
                 && cx < area.right()
             {
                 let gw = (area.right() - cx) as usize;
                 buf.set_stringn(cx, y, text::truncate(&rest, gw), gw, p.on(t.dim, t.bg));
             }
+        } else {
+            buf.set_stringn(
+                vx,
+                y,
+                text::truncate(&query, vw),
+                vw,
+                p.on(t.fg, t.bg),
+            );
         }
         y += 2;
     }
@@ -693,155 +770,150 @@ pub fn draw(f: &mut Frame, b: &mut Browser, theme: &Theme, depth: Depth) -> Opti
 
     // The list. The heading rows are not lines that the cursor can reach, so
     // the position of the cursor counts the entries only.
-    let rows = b.rows();
     let list_h = area.bottom().saturating_sub(y + 2) as usize;
-    let items = rows.iter().filter(|r| matches!(r, Row::Item(_))).count();
-    if items == 0 && y < last_free {
-        let msg = if !b.find.is_empty() {
-            "no name holds that text"
-        } else if b.database.is_some() {
-            "this database holds no table"
-        } else {
-            "no data file here. Press a to show every file, or h to go up."
-        };
-        buf.set_stringn(
-            area.x + 1,
-            y,
-            text::truncate(msg, area.width.saturating_sub(2) as usize),
-            area.width.saturating_sub(2) as usize,
-            p.on(t.dim, t.bg),
-        );
-    }
+    let mut new_lines = Vec::new();
+    {
+        let cache = b.ensure_cache();
+        let rows = &cache.rows;
+        let items = cache.item_rows.len();
+        if items == 0 && y < last_free {
+            let msg = if !b.find.is_empty() {
+                "no name holds that text"
+            } else if b.database.is_some() {
+                "this database holds no table"
+            } else {
+                "no data file here. Press a to show every file, or h to go up."
+            };
+            buf.set_stringn(
+                area.x + 1,
+                y,
+                text::truncate(msg, area.width.saturating_sub(2) as usize),
+                area.width.saturating_sub(2) as usize,
+                p.on(t.dim, t.bg),
+            );
+        }
 
-    // Find the row of the selected entry, and scroll to keep it on the
-    // screen. The heading rows move with the entries below them.
-    let sel = b.sel.min(items.saturating_sub(1));
-    let mut sel_row = 0;
-    let mut at = 0;
-    for (i, r) in rows.iter().enumerate() {
-        if let Row::Item(_) = r {
-            if at == sel {
-                sel_row = i;
+        // Find the row of the selected entry, and scroll to keep it on the
+        // screen. The heading rows move with the entries below them.
+        let sel = b.sel.min(items.saturating_sub(1));
+        let sel_row = cache.item_rows.get(sel).copied().unwrap_or(0);
+        let start = sel_row.saturating_sub(list_h.saturating_sub(1));
+
+        let mut item_at = cache.item_rows.partition_point(|&idx| idx < start);
+        for r in rows.iter().skip(start).take(list_h) {
+            if y >= area.bottom().saturating_sub(2) {
                 break;
             }
-            at += 1;
-        }
-    }
-    let start = sel_row.saturating_sub(list_h.saturating_sub(1));
-
-    let mut item_at = rows
-        .iter()
-        .take(start)
-        .filter(|r| matches!(r, Row::Item(_)))
-        .count();
-    for r in rows.iter().skip(start).take(list_h) {
-        if y >= area.bottom().saturating_sub(2) {
-            break;
-        }
-        match r {
-            Row::Heading(h) => {
-                buf.set_stringn(
-                    area.x + 1,
-                    y,
-                    text::truncate(h, area.width.saturating_sub(2) as usize),
-                    area.width.saturating_sub(2) as usize,
-                    p.bold(p.on(t.accent, t.bg)),
-                );
-            }
-            Row::Item(e) => {
-                let focused = item_at == sel;
-                // Keep where this entry is, for the mouse. A heading is not a
-                // line that the cursor can reach, so it gets no entry here.
-                b.lines.push((y, item_at));
-                item_at += 1;
-                let bg = if focused { t.cursor_row } else { t.bg };
-                buf.set_stringn(
-                    area.x,
-                    y,
-                    " ".repeat(area.width as usize),
-                    area.width as usize,
-                    p.bg(bg),
-                );
-
-                // A directory ends with a slash, so the eye tells the two
-                // apart with no color.
-                let label = if e.is_dir {
-                    format!("{}/", e.name)
-                } else {
-                    e.name.clone()
-                };
-                // A file that the user opened before shows its directory
-                // too. The name by itself would not say which file it is.
-                let label = if e.is_recent {
-                    let parent = e
-                        .path
-                        .parent()
-                        .map(short_path)
-                        .unwrap_or_default();
-                    format!("{label}   {parent}")
-                } else {
-                    label
-                };
-
-                let colour = if e.is_dir {
-                    t.accent
-                } else if e.format.is_some() {
-                    t.fg
-                } else {
-                    t.dim
-                };
-                let style = if focused {
-                    p.bold(p.on(colour, bg))
-                } else {
-                    p.on(colour, bg)
-                };
-                // The right block holds the format, the size and the time.
-                // It needs 30 screen columns, and the two spaces at the left
-                // edge and the one at the right edge need three more.
-                let name_w = (area.width as usize).saturating_sub(34).max(8);
-                buf.set_stringn(
-                    area.x + 2,
-                    y,
-                    text::fit(&label, name_w, peruse_core::Align::Left),
-                    name_w,
-                    style,
-                );
-
-                if !e.is_dir {
-                    let right = match &e.table {
-                        // A table of a database. The word says which entries
-                        // are views, and the count of the rows comes from the
-                        // catalog, so the list costs no scan. The mark ~ says
-                        // that the database estimated the count.
-                        Some(tbl) => {
-                            let kind = if tbl.is_view { "view" } else { "table" };
-                            let count = tbl
-                                .rows
-                                .map(|n| format!("~{} rows", human_count(n)))
-                                .unwrap_or_default();
-                            format!("{kind:>8}  {count:>20}")
-                        }
-                        None => {
-                            let fmt = e.format.map(|f| f.to_string()).unwrap_or_default();
-                            let size = human_bytes(e.bytes);
-                            let when = e.modified.map(ago).unwrap_or_default();
-                            format!("{fmt:>8}  {size:>9}  {when:>9}")
-                        }
-                    };
-                    let rx = area.x + 2 + name_w as u16;
-                    let rw = (area.right().saturating_sub(rx + 1)) as usize;
+            match r {
+                RowRef::Heading(h) => {
                     buf.set_stringn(
-                        rx,
+                        area.x + 1,
                         y,
-                        text::truncate(&right, rw),
-                        rw,
-                        p.on(t.dim, bg),
+                        text::truncate(h, area.width.saturating_sub(2) as usize),
+                        area.width.saturating_sub(2) as usize,
+                        p.bold(p.on(t.accent, t.bg)),
                     );
                 }
+                _ => {
+                    let Some(e) = b.entry_for(r) else {
+                        y += 1;
+                        continue;
+                    };
+                    let focused = item_at == sel;
+                    // Keep where this entry is, for the mouse. A heading is not a
+                    // line that the cursor can reach, so it gets no entry here.
+                    new_lines.push((y, item_at));
+                    item_at += 1;
+                    let bg = if focused { t.cursor_row } else { t.bg };
+                    buf.set_stringn(
+                        area.x,
+                        y,
+                        " ".repeat(area.width as usize),
+                        area.width as usize,
+                        p.bg(bg),
+                    );
+
+                    // A directory ends with a slash, so the eye tells the two
+                    // apart with no color.
+                    let label = if e.is_dir {
+                        format!("{}/", e.name)
+                    } else {
+                        e.name.clone()
+                    };
+                    // A file that the user opened before shows its directory
+                    // too. The name by itself would not say which file it is.
+                    let label = if e.is_recent {
+                        let parent = e
+                            .path
+                            .parent()
+                            .map(short_path)
+                            .unwrap_or_default();
+                        format!("{label}   {parent}")
+                    } else {
+                        label
+                    };
+
+                    let colour = if e.is_dir {
+                        t.accent
+                    } else if e.format.is_some() {
+                        t.fg
+                    } else {
+                        t.dim
+                    };
+                    let style = if focused {
+                        p.bold(p.on(colour, bg))
+                    } else {
+                        p.on(colour, bg)
+                    };
+                    // The right block holds the format, the size and the time.
+                    // It needs 30 screen columns, and the two spaces at the left
+                    // edge and the one at the right edge need three more.
+                    let name_w = (area.width as usize).saturating_sub(34).max(8);
+                    buf.set_stringn(
+                        area.x + 2,
+                        y,
+                        text::fit(&label, name_w, peruse_core::Align::Left),
+                        name_w,
+                        style,
+                    );
+
+                    if !e.is_dir {
+                        let right = match &e.table {
+                            // A table of a database. The word says which entries
+                            // are views, and the count of the rows comes from the
+                            // catalog, so the list costs no scan. The mark ~ says
+                            // that the database estimated the count.
+                            Some(tbl) => {
+                                let kind = if tbl.is_view { "view" } else { "table" };
+                                let count = tbl
+                                    .rows
+                                    .map(|n| format!("~{} rows", human_count(n)))
+                                    .unwrap_or_default();
+                                format!("{kind:>8}  {count:>20}")
+                            }
+                            None => {
+                                let fmt = e.format.map(|f| f.to_string()).unwrap_or_default();
+                                let size = human_bytes(e.bytes);
+                                let when = e.modified.map(ago).unwrap_or_default();
+                                format!("{fmt:>8}  {size:>9}  {when:>9}")
+                            }
+                        };
+                        let rx = area.x + 2 + name_w as u16;
+                        let rw = (area.right().saturating_sub(rx + 1)) as usize;
+                        buf.set_stringn(
+                            rx,
+                            y,
+                            text::truncate(&right, rw),
+                            rw,
+                            p.on(t.dim, bg),
+                        );
+                    }
+                }
             }
+            y += 1;
         }
-        y += 1;
     }
+    b.lines = new_lines;
 
     // The keys, along the last row.
     let hints = if b.finding {
@@ -1703,6 +1775,34 @@ mod render_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn go_to_normalizes_verbatim_windows_paths() {
+        let d = sample("verbatim-dir");
+        let mut b = Browser::new(d.clone(), &Config::default());
+        b.go_to(d.join("sub"));
+        let dir_str = b.dir.to_string_lossy();
+        assert!(
+            !dir_str.starts_with(r"\\?\"),
+            "chooser kept a verbatim prefix: {dir_str}"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_quits_the_chooser_and_cancels_find() {
+        let d = sample("ctrl-c");
+        let mut b = Browser::new(d, &Config::default());
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        // While typing in find, Ctrl+C cancels find without quitting.
+        b.on_key(&key(KeyCode::Char('/')));
+        b.on_key(&key(KeyCode::Char('a')));
+        b.on_key(&ctrl_c);
+        assert!(!b.finding);
+        assert!(!b.quit);
+        // In the list, Ctrl+C quits the chooser.
+        b.on_key(&ctrl_c);
+        assert!(b.quit);
     }
 
     #[test]

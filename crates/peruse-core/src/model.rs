@@ -233,13 +233,27 @@ fn push_field(out: &mut Vec<Column>, part: &str) {
     if s.is_empty() {
         return;
     }
-    // The name comes first. A name in quotation marks can hold a space, so
-    // the split must respect the marks.
+    // The name comes first. A name in quotation marks can hold a space or
+    // doubled quotation marks, so scan until an unescaped closing mark.
     let (name, ty) = if let Some(rest) = s.strip_prefix('"') {
-        match rest.find('"') {
-            Some(end) => (rest[..end].replace("\"\"", "\""), rest[end + 1..].trim()),
-            None => return,
+        let mut name = String::new();
+        let mut chars = rest.char_indices().peekable();
+        let mut end = None;
+        while let Some((i, c)) = chars.next() {
+            if c == '"' {
+                if let Some(&(_, '"')) = chars.peek() {
+                    chars.next();
+                    name.push('"');
+                } else {
+                    end = Some(i + 1);
+                    break;
+                }
+            } else {
+                name.push(c);
+            }
         }
+        let Some(end) = end else { return };
+        (name, rest[end..].trim())
     } else {
         match s.find(' ') {
             Some(i) => (s[..i].to_string(), s[i + 1..].trim()),
@@ -560,10 +574,11 @@ mod tests {
 
     #[test]
     fn a_field_name_in_quotation_marks_keeps_its_spaces() {
-        let f = struct_fields("STRUCT(\"first name\" VARCHAR, \"a,b\" INTEGER, plain DATE)");
+        let f = struct_fields("STRUCT(\"first name\" VARCHAR, \"a,b\" INTEGER, \"x\"\"y\" BIGINT, plain DATE)");
         let names: Vec<&str> = f.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["first name", "a,b", "plain"]);
+        assert_eq!(names, ["first name", "a,b", "x\"y", "plain"]);
         assert_eq!(f[1].sql_type, "INTEGER");
+        assert_eq!(f[2].sql_type, "BIGINT");
     }
 
     #[test]

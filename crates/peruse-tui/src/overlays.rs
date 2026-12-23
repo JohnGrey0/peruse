@@ -90,6 +90,40 @@ fn window_start(sel: usize, len: usize, window: usize) -> usize {
     sel.saturating_sub(window / 2).min(len - window)
 }
 
+/// Draws a single-line input box with horizontal scrolling around the cursor.
+///
+/// Reuses `text::scroll_start` and `text::drop_cols` so long inputs stay
+/// visible at the cursor and never overflow the allotted width. Returns the
+/// clamped terminal cursor position, or `None` when the width is zero.
+#[allow(clippy::too_many_arguments)]
+fn draw_scrolled_input(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: usize,
+    value: &str,
+    cursor_col: usize,
+    style: Style,
+    ellipsis_style: Style,
+) -> Option<Position> {
+    if width == 0 {
+        return None;
+    }
+    let skip = text::scroll_start(cursor_col, width);
+    let cursor_x = x.saturating_add((cursor_col - skip) as u16);
+    let (shown, blank) = text::drop_cols(value, skip);
+    let bx = x.saturating_add(blank as u16);
+    let right = x.saturating_add(width as u16);
+    if bx < right {
+        let w = (right - bx) as usize;
+        buf.set_stringn(bx, y, text::truncate(shown, w), w, style);
+    }
+    if skip > 0 && cursor_x > x {
+        buf.set_stringn(x, y, "…", 1, ellipsis_style);
+    }
+    Some(Position::new(cursor_x.min(right.saturating_sub(1)), y))
+}
+
 /// Draws the ghost completion after the cursor, in a dim color.
 ///
 /// The three prompts inside an overlay call this. The prompt at the bottom of
@@ -224,7 +258,8 @@ pub fn draw_help(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> OverlayH
         false,
     ));
 
-    let max_scroll = lines.len().saturating_sub(inner.height as usize) as u16;
+    let max_scroll = u16::try_from(lines.len().saturating_sub(inner.height as usize))
+        .unwrap_or(u16::MAX);
     let scroll = app.help_scroll.min(max_scroll);
     let key_w = 16usize.min(inner.width as usize / 3);
 
@@ -403,13 +438,13 @@ fn draw_desc(
 /// One row reads as one command: a mark, the keys, the description and the
 /// group. The full list comes under group headings, and a query gives a flat
 /// list with the matched characters marked.
-pub fn draw_palette(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> OverlayHit {
+pub fn draw_palette(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Drawn {
     let outer = palette_rect(area);
     let inner = frame(buf, outer, "run a command", app, p);
     let t = &app.theme;
     let mut hit = OverlayHit::new(app.mode, outer);
     if inner.width < 8 || inner.height < 1 {
-        return hit;
+        return Drawn { hit, cursor: None };
     }
 
     let query = app.input.text();
@@ -431,16 +466,18 @@ pub fn draw_palette(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Overl
     } else {
         inner.width as usize
     };
-    // The mark of the prompt takes two columns, and the caller counts on that
-    // width to put the terminal cursor. See [`palette_rect`].
     buf.set_stringn(inner.x, inner.y, "› ", MARK_W, p.bold(p.on(t.accent, t.bg_alt)));
-    buf.set_stringn(
+    let cursor = draw_scrolled_input(
+        buf,
         inner.x + MARK_W as u16,
         inner.y,
-        text::truncate(&query, prompt_w.saturating_sub(MARK_W)),
         prompt_w.saturating_sub(MARK_W),
+        &query,
+        app.input.cursor_col(),
         p.on(t.fg, t.bg_alt),
-    );
+        p.on(t.dim, t.bg_alt),
+    )
+    .map(|pos| Position::new(pos.x.min(inner.right().saturating_sub(1)), pos.y));
     if with_count {
         buf.set_stringn(
             inner.right() - count_w as u16,
@@ -474,7 +511,7 @@ pub fn draw_palette(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Overl
             );
         }
         hints(buf, outer, app, p, " Esc closes the palette ");
-        return hit;
+        return Drawn { hit, cursor };
     }
 
     let list_h = (inner.height as usize).saturating_sub(2);
@@ -483,7 +520,7 @@ pub fn draw_palette(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Overl
         // palette. A box with no row and no way out is the worst state of an
         // overlay: the user cannot see what to press.
         hints(buf, outer, app, p, " Esc closes the palette ");
-        return hit;
+        return Drawn { hit, cursor };
     }
     let sel = app.palette_sel.min(items.len() - 1);
 
@@ -615,7 +652,7 @@ pub fn draw_palette(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Overl
     }
 
     hints(buf, outer, app, p, " ↑↓ select · Enter run · Esc closes ");
-    hit
+    Drawn { hit, cursor }
 }
 
 /// Draws the theme picker.
@@ -624,10 +661,20 @@ pub fn draw_theme_picker(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> 
     let inner = frame(buf, outer, "theme", app, p);
     let t = &app.theme;
     let mut hit = OverlayHit::new(app.mode, outer);
+    if inner.width == 0 || inner.height == 0 {
+        return hit;
+    }
 
     let list_h = inner.height.saturating_sub(1) as usize;
     let sel = app.theme_sel.min(app.themes.len().saturating_sub(1));
     let start = window_start(sel, app.themes.len(), list_h);
+    let show_swatches = inner.width >= 22;
+    let name_w = if show_swatches {
+        (inner.width as usize).saturating_sub(14).max(8)
+    } else {
+        inner.width as usize
+    }
+    .min(inner.width as usize);
 
     for (i, theme) in app.themes.iter().skip(start).take(list_h).enumerate() {
         let y = inner.y + i as u16;
@@ -641,7 +688,6 @@ pub fn draw_theme_picker(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> 
             inner.width as usize,
             p.bg(bg),
         );
-        let name_w = (inner.width as usize).saturating_sub(14).max(8);
         let style = if selected {
             p.bold(p.on(t.accent, bg))
         } else {
@@ -656,71 +702,88 @@ pub fn draw_theme_picker(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> 
         );
 
         // Show the colors that the theme gives to the families of values.
-        // The user can then select a theme without a test of each theme.
-        let swatch = [theme.number, theme.string, theme.temporal, theme.boolean, theme.null];
-        for (n, c) in swatch.iter().enumerate() {
-            buf.set_stringn(
-                inner.x + name_w as u16 + 1 + n as u16 * 2,
-                y,
-                "██",
-                2,
-                p.on(*c, bg),
-            );
+        // Hide the swatches on very narrow boxes so they stay inside the border.
+        if show_swatches {
+            let swatch = [theme.number, theme.string, theme.temporal, theme.boolean, theme.null];
+            for (n, c) in swatch.iter().enumerate() {
+                let sx = inner.x + name_w as u16 + 1 + n as u16 * 2;
+                if sx + 2 <= inner.right() {
+                    buf.set_stringn(sx, y, "██", 2, p.on(*c, bg));
+                }
+            }
         }
     }
 
-    buf.set_stringn(
-        inner.x,
-        outer.bottom().saturating_sub(1),
-        " ↑↓ preview · Enter apply · Esc cancel ",
-        inner.width as usize,
-        p.on(t.dim, t.bg_alt),
-    );
+    hints(buf, outer, app, p, " ↑↓ preview · Enter apply · Esc cancel ");
     hit
 }
 
 /// Draws the cell inspector with the complete value of one cell.
 pub fn draw_cell(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> OverlayHit {
     let outer = centered(area, 80, 70, 100);
-    let col = app
-        .schema
-        .columns
-        .get(app.cursor_col)
-        .map(|c| format!("{} · {}", c.name, c.short_type()))
-        .unwrap_or_default();
-    let inner = frame(
-        buf,
-        outer,
-        &format!("row {} · {col}", app.cursor_row.saturating_add(1)),
-        app,
-        p,
-    );
+    let title = match app.cell_title.as_deref() {
+        Some(path) => format!("row {} · {path}", app.cursor_row.saturating_add(1)),
+        None => {
+            let col = app
+                .schema
+                .columns
+                .get(app.cursor_col)
+                .map(|c| format!("{} · {}", c.name, c.short_type()))
+                .unwrap_or_default();
+            format!("row {} · {col}", app.cursor_row.saturating_add(1))
+        }
+    };
+    let inner = frame(buf, outer, &title, app, p);
     let t = &app.theme;
+    let mut hit = OverlayHit::new(app.mode, outer);
+    if inner.width == 0 || inner.height == 0 {
+        return hit;
+    }
 
     let value = app.cell_value.as_deref().unwrap_or("…");
-    // The grid writes a control character as a visible mark, and the
-    // inspector must say the same. The terminal library drops such a
-    // character, so `a<tab>b` read as `ab` here, and an escape sequence lost
-    // its first character and read as a plain `[31m`. A line end keeps its
-    // work: it starts a new line.
-    let shown: String = value
-        .split('\n')
-        .map(|line| text::sanitize(line.trim_end_matches('\r')))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let lines = text::wrap(&shown, inner.width as usize);
-    let max_scroll = lines.len().saturating_sub(inner.height as usize) as u16;
+    // Cache wrapped lines keyed by cell epoch, width, and length so scrolling
+    // large cells does not re-sanitize and re-wrap on every frame.
+    let cache_hit = app.cell_wrap.borrow().as_ref().is_some_and(|c| {
+        c.epoch == app.cell_epoch && c.width == inner.width && c.len == value.len()
+    });
+    if !cache_hit {
+        // The grid writes a control character as a visible mark, and the
+        // inspector must say the same. The terminal library drops such a
+        // character, so `a<tab>b` read as `ab` here, and an escape sequence lost
+        // its first character and read as a plain `[31m`. A line end keeps its
+        // work: it starts a new line.
+        let shown: String = value
+            .split('\n')
+            .map(|line| text::sanitize(line.trim_end_matches('\r')))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines = text::wrap(&shown, inner.width as usize);
+        *app.cell_wrap.borrow_mut() = Some(crate::app::CellWrap {
+            epoch: app.cell_epoch,
+            width: inner.width,
+            len: value.len(),
+            lines,
+        });
+    }
+    let cache = app.cell_wrap.borrow();
+    let lines = &cache.as_ref().unwrap().lines;
+    let max_scroll = u16::try_from(lines.len().saturating_sub(inner.height as usize))
+        .unwrap_or(u16::MAX);
     let scroll = app.cell_scroll.min(max_scroll);
 
-    let kind = app
-        .schema
-        .columns
-        .get(app.cursor_col)
-        .map(|c| c.kind)
-        .unwrap_or(peruse_core::CellKind::Text);
+    // A nested value from Record View has its own leaf type, not the outer
+    // column type, so paint it in the neutral text color.
     let style = if value == "NULL" {
         p.on(t.null, t.bg_alt)
+    } else if app.cell_title.is_some() {
+        p.on(t.fg, t.bg_alt)
     } else {
+        let kind = app
+            .schema
+            .columns
+            .get(app.cursor_col)
+            .map(|c| c.kind)
+            .unwrap_or(peruse_core::CellKind::Text);
         p.on(crate::grid::kind_color(t, kind), t.bg_alt)
     };
 
@@ -754,7 +817,6 @@ pub fn draw_cell(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> OverlayH
     );
     // The inspector holds one value and no list. A click inside it therefore
     // selects nothing.
-    let mut hit = OverlayHit::new(app.mode, outer);
     hit.scroll_max = Some(max_scroll);
     hit
 }
@@ -824,25 +886,28 @@ pub fn draw_record(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Drawn 
             lw,
             p.bold(p.on(t.accent, t.bg_alt)),
         );
-        let shown = if app.record_finding {
-            app.input.text()
-        } else {
-            app.record_find.clone()
-        };
         let w = (inner.width as usize).saturating_sub(lw);
-        buf.set_stringn(
-            inner.x + lw as u16,
-            inner.y,
-            text::truncate(&shown, w),
-            w,
-            p.on(t.fg, t.bg_alt),
-        );
         if app.record_finding {
-            cursor = Some(Position::new(
-                (inner.x + lw as u16 + app.input.cursor_col() as u16).min(inner.right() - 1),
+            let shown = app.input.text();
+            cursor = draw_scrolled_input(
+                buf,
+                inner.x + lw as u16,
                 inner.y,
-            ));
+                w,
+                &shown,
+                app.input.cursor_col(),
+                p.on(t.fg, t.bg_alt),
+                p.on(t.dim, t.bg_alt),
+            );
             ghost(buf, app, p, cursor, inner.right());
+        } else {
+            buf.set_stringn(
+                inner.x + lw as u16,
+                inner.y,
+                text::truncate(&app.record_find, w),
+                w,
+                p.on(t.fg, t.bg_alt),
+            );
         }
     }
     let top = inner.y + if find_on { 2 } else { 0 };
@@ -1146,7 +1211,11 @@ fn draw_build_list(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Overla
 
     // Show the expression that the list compiles to. The user can then see
     // what the builder sends to the database.
-    let sql = app.fset.to_sql().unwrap_or_else(|| "(no filter)".into());
+    let sql = app
+        .fset
+        .to_sql()
+        .map(|s| s.replace('\n', " "))
+        .unwrap_or_else(|| "(no filter)".into());
     buf.set_stringn(
         inner.x,
         inner.bottom().saturating_sub(1),
@@ -1176,17 +1245,17 @@ fn draw_build_column(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Draw
 
     let query = app.input.text();
     let label = "› ";
-    buf.set_stringn(
-        inner.x,
+    let lw = text::width(label);
+    buf.set_stringn(inner.x, inner.y, label, lw, p.on(t.fg, t.bg_alt));
+    let cursor = draw_scrolled_input(
+        buf,
+        inner.x + lw as u16,
         inner.y,
-        format!("{label}{query}"),
-        inner.width as usize,
+        (inner.width as usize).saturating_sub(lw),
+        &query,
+        app.input.cursor_col(),
         p.on(t.fg, t.bg_alt),
-    );
-    let cursor = Position::new(
-        (inner.x + text::width(label) as u16 + app.input.cursor_col() as u16)
-            .min(inner.right() - 1),
-        inner.y,
+        p.on(t.dim, t.bg_alt),
     );
 
     let cols = app.build_columns();
@@ -1200,10 +1269,7 @@ fn draw_build_column(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Draw
             p.on(t.dim, t.bg_alt),
         );
         hints(buf, outer, app, p, " type to search · Esc back ");
-        return Drawn {
-            hit,
-            cursor: Some(cursor),
-        };
+        return Drawn { hit, cursor };
     }
     let sel = app.pick_sel.min(cols.len() - 1);
     let start = window_start(sel, cols.len(), list_h);
@@ -1253,10 +1319,7 @@ fn draw_build_column(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Draw
             cols.len()
         ),
     );
-    Drawn {
-        hit,
-        cursor: Some(cursor),
-    }
+    Drawn { hit, cursor }
 }
 
 /// Draws the list of operators.
@@ -1359,12 +1422,15 @@ fn draw_build_value(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Drawn
     );
     let value = app.input.text();
     let vw = (inner.width as usize).saturating_sub(lw);
-    buf.set_stringn(
+    let at = draw_scrolled_input(
+        buf,
         inner.x + lw as u16,
         inner.y,
-        text::truncate(&value, vw),
         vw,
+        &value,
+        app.input.cursor_col(),
         p.on(t.lit, t.bg_alt),
+        p.on(t.dim, t.bg_alt),
     );
 
     // The guard checks a typed expression while the user types it. A very
@@ -1401,10 +1467,6 @@ fn draw_build_value(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Drawn
             " Enter next · Esc back "
         },
     );
-    let at = Some(Position::new(
-        (inner.x + lw as u16 + app.input.cursor_col() as u16).min(inner.right() - 1),
-        inner.y,
-    ));
     ghost(buf, app, p, at, inner.right());
     Drawn { hit, cursor: at }
 }
@@ -1467,17 +1529,16 @@ pub fn draw_settings(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) -> Draw
         let value = app.setting_value(*s);
         if selected && app.settings_editing {
             let shown = app.input.text();
-            buf.set_stringn(
+            cursor = draw_scrolled_input(
+                buf,
                 x,
                 y,
-                text::fit(&shown, value_w, Align::Left),
                 value_w,
+                &shown,
+                app.input.cursor_col(),
                 p.on(t.lit, bg),
+                p.on(t.dim, bg),
             );
-            cursor = Some(Position::new(
-                (x + app.input.cursor_col() as u16).min(inner.right() - 1),
-                y,
-            ));
             ghost(buf, app, p, cursor, x + value_w as u16);
         } else if value.is_empty() {
             buf.set_stringn(
@@ -1953,6 +2014,64 @@ mod tests {
             "no item follows the selected one: start {start}"
         );
         assert!(start < sel, "no item comes before the selected one");
+    }
+
+    #[test]
+    fn palette_cursor_is_none_on_tiny_screen_and_clamped_on_long_input() {
+        let mut app = palette_app("cursor-clamp");
+        let p = Paint::new(Depth::True);
+
+        // Very narrow terminal gives inner.width < 8, so cursor must be None.
+        let tiny = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(tiny);
+        let drawn = draw_palette(&mut buf, tiny, &app, &p);
+        assert_eq!(drawn.cursor, None);
+
+        // Very long input must scroll and clamp cursor inside the palette box.
+        let area = Rect::new(0, 0, 60, 14);
+        app.input.set(&"a".repeat(200));
+        let mut buf = Buffer::empty(area);
+        let drawn = draw_palette(&mut buf, area, &app, &p);
+        let pos = drawn.cursor.expect("cursor should be visible");
+        let r = palette_rect(area);
+        assert!(pos.x >= r.x + 4 && pos.x < r.right().saturating_sub(2), "{pos:?} vs {r:?}");
+    }
+
+    #[test]
+    fn cell_inspector_renders_cell_title_and_saturates_scroll_max() {
+        let mut app = palette_app("cell-title-scroll");
+        let p = Paint::new(Depth::True);
+        app.mode = crate::app::Mode::Cell;
+        app.cell_title = Some("actor.login".into());
+        app.cell_value = Some("hello".into());
+        app.cell_epoch = 1;
+
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        let _hit = draw_cell(&mut buf, area, &app, &p);
+        let s = dump(&buf);
+        assert!(s.contains("actor.login"), "cell_title was ignored:\n{s}");
+
+        // Over u16::MAX lines must saturate scroll_max instead of wrapping to a tiny number.
+        let huge = "x\n".repeat(70_000);
+        app.cell_value = Some(huge);
+        app.cell_epoch = 2;
+        let mut buf = Buffer::empty(area);
+        let hit = draw_cell(&mut buf, area, &app, &p);
+        assert_eq!(hit.scroll_max, Some(u16::MAX));
+    }
+
+    #[test]
+    fn theme_picker_clamps_narrow_boxes_and_hides_swatches() {
+        let mut app = palette_app("theme-narrow");
+        let p = Paint::new(Depth::True);
+        app.mode = crate::app::Mode::ThemePicker;
+        for w in [10u16, 16, 20, 24, 30, 80] {
+            let area = Rect::new(0, 0, w, 12);
+            let mut buf = Buffer::empty(area);
+            let _hit = draw_theme_picker(&mut buf, area, &app, &p);
+            assert_eq!(buf.area, area);
+        }
     }
 
     #[test]
