@@ -860,11 +860,17 @@ fn member(path: &Path, rel: &str) -> Option<Member> {
 /// Finds the files of a glob, with the DuckDB function `glob()`. The set is
 /// therefore the set that the engine reads.
 fn resolve_glob(input: &str) -> Option<Target> {
+    if input.contains("://") {
+        return None;
+    }
     let pattern = if cfg!(windows) {
         source::tidy_path(&source::untidy_path(input))
     } else {
         input.to_string()
     };
+    if pattern.contains("://") {
+        return None;
+    }
     let wild = pattern.find(['*', '?', '['])?;
     let slash = pattern[..wild].rfind('/');
     let (base, suffix) = match slash {
@@ -879,6 +885,13 @@ fn resolve_glob(input: &str) -> Option<Target> {
     };
 
     let conn = duckdb::Connection::open_in_memory().ok()?;
+    conn.execute_batch(
+        "SET autoinstall_known_extensions = false;\n\
+         SET autoload_known_extensions = false;\n\
+         SET threads TO 1;\n\
+         SET lock_configuration = true;\n",
+    )
+    .ok()?;
     let mut stmt = conn.prepare("SELECT file FROM glob(?)").ok()?;
     let mut rows = stmt.query([&pattern]).ok()?;
     let mut files = Vec::new();
@@ -2427,6 +2440,30 @@ mod tests {
 
         let _ = fs::remove_dir(&linked_parent).or_else(|_| fs::remove_file(&linked_parent));
         let _ = fs::remove_dir(&linked_sub).or_else(|_| fs::remove_file(&linked_sub));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn url_scheme_glob_is_rejected_without_loading_extensions() {
+        let (base, share, cache) = setup("loop3-url-glob");
+        let probe = Fake::new(&share);
+        let cfg = settings(&cache);
+
+        for url in [
+            "https://example.com/*.parquet",
+            "http://example.com/data/*.csv",
+            "s3://example-bucket/*.parquet",
+        ] {
+            assert!(
+                resolve_glob(url).is_none(),
+                "resolve_glob must reject URL scheme input: {url}"
+            );
+            assert!(
+                matches!(plan(url, &cfg, &probe), Plan::InPlace(None)),
+                "plan must return InPlace(None) for URL scheme input: {url}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

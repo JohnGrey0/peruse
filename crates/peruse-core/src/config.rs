@@ -458,7 +458,9 @@ impl Resources {
             cpu: cpu_name(),
             total_memory: (total > 0).then_some(total),
             free_memory: (free > 0).then_some(free),
-            temp_dir: std::env::temp_dir().join("peruse"),
+            temp_dir: crate::dirs::cache_dir()
+                .map(|d| d.join("temp"))
+                .unwrap_or_else(|| std::env::temp_dir().join("peruse")),
         }
     }
 
@@ -672,7 +674,10 @@ mod tests {
     fn the_machine_gives_its_number_of_cores() {
         let r = Resources::read();
         assert!(r.cores >= 1);
-        assert!(r.temp_dir.ends_with("peruse"));
+        let expected = crate::dirs::cache_dir()
+            .map(|d| d.join("temp"))
+            .unwrap_or_else(|| std::env::temp_dir().join("peruse"));
+        assert_eq!(r.temp_dir, expected);
     }
 
     #[test]

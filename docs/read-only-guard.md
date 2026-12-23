@@ -42,7 +42,10 @@ locks the connection. It sets, in this order:
 The function `glob()` stops after the lock, so the engine finds the files
 first. The engine never installs an extension and never loads one: the settings
 `autoinstall_known_extensions` and `autoload_known_extensions` are both
-`false`, so the engine cannot reach the network either. The test
+`false`, so the engine cannot reach the network either. The cache planner's
+`resolve_glob` rejects URL schemes (`://`) before opening DuckDB and applies
+the same extension-blocking and `lock_configuration = true` settings to its
+temporary in-memory connection. The test
 `the_engine_does_not_download_an_extension` proves it.
 
 The lock changes what a statement from `-q` can do. A statement can no longer
@@ -191,14 +194,19 @@ object, and the SQL does not come from the user, so step 4 and step 5 do not
 see it.
 
 Before Peruse reads any view or macro of a database, the function
-`check_stored_objects` reads the stored SQL from `duckdb_views()` and from the
-macro definitions, and it runs each through the guard. A view body is a
+`check_stored_objects` reads the stored SQL from `duckdb_views()` and inspects
+user-defined macros in `duckdb_functions()`. A view body is a
 `CREATE VIEW … AS <query>`, so the guard drops the part up to the first `AS`
-and checks the query. A database with a view or a macro that writes does not
-open, and the message names the object. The test
-`a_database_with_a_view_that_writes_does_not_open` proves it, and
-`a_database_with_a_normal_view_still_opens` proves that a view that reads is
-not refused.
+and checks the query. Because DuckDB's `duckdb_functions()` catalog does not
+expose macro `default_parameters`, Peruse refuses databases containing
+user-defined macros or table macros that accept parameters (`len(parameters) > 0`),
+while inspecting 0-parameter macros through `ensure_macro_body_read_only`. A
+database with a view or macro that fails these checks does not open, and the
+message names the object. The tests
+`a_database_with_a_view_that_writes_does_not_open` and
+`a_database_with_a_parameterized_or_default_param_macro_does_not_open` prove
+it, and `a_database_with_a_normal_view_still_opens` proves that an ordinary
+view and a 0-parameter read-only macro still open.
 
 ## Layer D: the read-only handle on Windows
 
@@ -360,12 +368,17 @@ The guard runs at four points:
 2. In `main.rs`, on the option `--filter`, before Peruse opens the file.
 3. In `app.rs`, after each key in the prompt. The user therefore sees an error
    before the user presses Enter.
-4. In `worker.rs`, on each request `SetView`. The worker checks the statement
-   with `ensure_read_only` and the filter with `ensure_safe_predicate`. A view
-   holds text of the user in these two places, and each place gets the check
-   that fits it.
+4. In `worker.rs`, on every request that accepts a `View` (`SetView`, `Page`,
+   `Row`, `Stats`, `Band`, `RowJson`, `Cell`, and `Search`). The worker checks
+   the statement with `ensure_read_only` and the filter with
+   `ensure_safe_predicate`. A view holds text of the user in these two places,
+   and each place gets the check that fits it.
+5. In `engine.rs`, at every public query entry point taking a `View` (and in
+   `sorted_window`, which uses single-statement `execute`), as defense in depth
+   for direct library callers.
 
-The check in the worker is the last check. It makes sure that no text of the
-user reaches the engine without a check, whatever the caller does. The test
-`a_filter_that_writes_never_reaches_the_engine` sends a filter that writes
-directly to the worker, past the front end, and the worker refuses it.
+The checks in the worker and the engine make sure that no text of the user
+reaches DuckDB without a guard check, whatever the caller does. The tests
+`a_filter_that_writes_never_reaches_the_engine`,
+`every_view_request_enforces_the_read_only_guard`, and
+`direct_engine_queries_enforce_the_read_only_guard` verify these paths.

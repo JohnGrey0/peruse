@@ -582,6 +582,23 @@ fn fail(tx: &Sender<Response>, epoch: u64, context: &str, e: impl std::fmt::Disp
     .map_err(|_| ())
 }
 
+/// Checks both user-supplied SQL fields of a [`View`] before it reaches the
+/// engine.
+///
+/// A view holds user text in two places: a custom SQL query in `Base::Sql`,
+/// and an optional `WHERE` predicate in `filter`. Every request that accepts
+/// a [`View`] runs this guard, so no unchecked view reaches the engine even
+/// when a caller bypasses `SetView`.
+fn guard_view(view: &View) -> Result<(), (&'static str, sql_guard::GuardError)> {
+    if let Base::Sql(sql) = &view.base {
+        sql_guard::ensure_read_only(sql).map_err(|e| ("query", e))?;
+    }
+    if let Some(filter) = &view.filter {
+        sql_guard::ensure_safe_predicate(filter).map_err(|e| ("filter", e))?;
+    }
+    Ok(())
+}
+
 /// Does the work of one request and sends the response or the error.
 ///
 /// The function gives `Err(())` only when the worker must stop.
@@ -590,23 +607,9 @@ fn handle(engine: &mut Engine, req: Request, tx: &Sender<Response>) -> Result<()
         Request::Shutdown => Err(()),
 
         Request::SetView { epoch, view, limit, cols } => {
-            // The guard runs two times. The user interface checks the text
-            // while the user types it. This check makes sure that no view
-            // reaches the engine without a check, whatever the caller does.
-            //
-            // A view holds text of the user in two places. The statement is a
-            // complete query, and `query.rs` puts the filter into a
-            // `WHERE (...)` part of a statement that Peruse builds. The two
-            // places therefore need two different checks, and a check of the
-            // statement alone leaves the filter open.
-            if let Base::Sql(sql) = &view.base
-                && let Err(e) = sql_guard::ensure_read_only(sql) {
-                    return fail(tx, epoch, "query", e);
-                }
-            if let Some(filter) = &view.filter
-                && let Err(e) = sql_guard::ensure_safe_predicate(filter) {
-                    return fail(tx, epoch, "filter", e);
-                }
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
+            }
             let schema = match engine.describe(&view) {
                 Ok(s) => s,
                 Err(e) => return fail(tx, epoch, "schema", e),
@@ -627,21 +630,34 @@ fn handle(engine: &mut Engine, req: Request, tx: &Sender<Response>) -> Result<()
         }
 
         Request::Page { epoch, view, schema, offset, limit, cols } => {
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
+            }
             match engine.page_columns(&view, &schema, cols, limit, offset) {
                 Ok(page) => tx.send(Response::Page { epoch, page }).map_err(|_| ()),
                 Err(e) => fail(tx, epoch, "rows", e),
             }
         }
 
-        Request::Row { epoch, view, schema, row } => match engine.page(&view, &schema, 1, row) {
-            Ok(page) => {
-                let cells = (0..page.ncols).map(|c| page.cell(0, c).map(str::to_string)).collect();
-                tx.send(Response::Row { epoch, row, cells }).map_err(|_| ())
+        Request::Row { epoch, view, schema, row } => {
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
             }
-            Err(e) => fail(tx, epoch, "row", e),
-        },
+            match engine.page(&view, &schema, 1, row) {
+                Ok(page) => {
+                    let cells = (0..page.ncols)
+                        .map(|c| page.cell(0, c).map(str::to_string))
+                        .collect();
+                    tx.send(Response::Row { epoch, row, cells }).map_err(|_| ())
+                }
+                Err(e) => fail(tx, epoch, "row", e),
+            }
+        }
 
         Request::Stats { epoch, view, column, top_k } => {
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
+            }
             match engine.column_stats(&view, &column, top_k) {
                 Ok(stats) => tx
                     .send(Response::Stats { epoch, stats: Box::new(stats) })
@@ -650,12 +666,15 @@ fn handle(engine: &mut Engine, req: Request, tx: &Sender<Response>) -> Result<()
             }
         }
 
-        Request::Band { epoch, view, columns, values } => match engine
-            .column_band(&view, &columns, values)
-        {
-            Ok(briefs) => tx.send(Response::Band { epoch, briefs }).map_err(|_| ()),
-            Err(e) => fail(tx, epoch, "column band", e),
-        },
+        Request::Band { epoch, view, columns, values } => {
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
+            }
+            match engine.column_band(&view, &columns, values) {
+                Ok(briefs) => tx.send(Response::Band { epoch, briefs }).map_err(|_| ()),
+                Err(e) => fail(tx, epoch, "column band", e),
+            }
+        }
 
         Request::Configure { epoch, threads, memory_limit } => {
             match engine.apply_settings(threads, memory_limit.as_deref()) {
@@ -670,6 +689,9 @@ fn handle(engine: &mut Engine, req: Request, tx: &Sender<Response>) -> Result<()
             }
         }
         Request::RowJson { epoch, view, schema, row } => {
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
+            }
             match engine.row_json(&view, &schema, row) {
                 Ok(json) => tx
                     .send(Response::RowJson { epoch, row, json })
@@ -677,14 +699,22 @@ fn handle(engine: &mut Engine, req: Request, tx: &Sender<Response>) -> Result<()
                 Err(e) => fail(tx, epoch, "record", e),
             }
         }
-        Request::Cell { epoch, view, column, row } => match engine.cell(&view, &column, row) {
-            Ok(value) => tx
-                .send(Response::Cell { epoch, row, column, value })
-                .map_err(|_| ()),
-            Err(e) => fail(tx, epoch, "cell", e),
-        },
+        Request::Cell { epoch, view, column, row } => {
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
+            }
+            match engine.cell(&view, &column, row) {
+                Ok(value) => tx
+                    .send(Response::Cell { epoch, row, column, value })
+                    .map_err(|_| ()),
+                Err(e) => fail(tx, epoch, "cell", e),
+            }
+        }
 
         Request::Search { epoch, view, schema, needle, from, scan, limit, descending } => {
+            if let Err((context, e)) = guard_view(&view) {
+                return fail(tx, epoch, context, e);
+            }
             match engine.search(&view, &schema, &needle, from, scan, limit, descending) {
                 Ok(hits) => tx
                     .send(Response::Search { epoch, hits, from, scan })
@@ -1198,5 +1228,107 @@ mod tests {
         // The next session reads the same copy, with no copy at all.
         assert!(matches!(plan(&input, &settings, &probe), Plan::Ready(_)));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn every_view_request_enforces_the_read_only_guard() {
+        let worker = worker_on_csv("all-view-guards");
+        let col = Column::new("id", "BIGINT", false);
+        let schema = Schema { columns: vec![col.clone()] };
+
+        let cases = [
+            (
+                "query",
+                View {
+                    base: Base::Sql("DROP TABLE src".into()),
+                    ..View::default()
+                },
+            ),
+            (
+                "filter",
+                View {
+                    filter: Some("1=1; DROP TABLE src".into()),
+                    ..View::default()
+                },
+            ),
+        ];
+
+        let mut epoch = 1u64;
+        for (expected_ctx, view) in cases {
+            let requests = vec![
+                Request::Page {
+                    epoch,
+                    view: view.clone(),
+                    schema: schema.clone(),
+                    offset: 0,
+                    limit: 10,
+                    cols: None,
+                },
+                Request::Row {
+                    epoch: epoch + 1,
+                    view: view.clone(),
+                    schema: schema.clone(),
+                    row: 0,
+                },
+                Request::Stats {
+                    epoch: epoch + 2,
+                    view: view.clone(),
+                    column: col.clone(),
+                    top_k: 5,
+                },
+                Request::Band {
+                    epoch: epoch + 3,
+                    view: view.clone(),
+                    columns: vec![col.clone()],
+                    values: true,
+                },
+                Request::RowJson {
+                    epoch: epoch + 4,
+                    view: view.clone(),
+                    schema: schema.clone(),
+                    row: 0,
+                },
+                Request::Cell {
+                    epoch: epoch + 5,
+                    view: view.clone(),
+                    column: "id".into(),
+                    row: 0,
+                },
+                Request::Search {
+                    epoch: epoch + 6,
+                    view: view.clone(),
+                    schema: schema.clone(),
+                    needle: "1".into(),
+                    from: 0,
+                    scan: 10,
+                    limit: 5,
+                    descending: false,
+                },
+            ];
+            epoch += 10;
+
+            for req in requests {
+                let req_epoch = req.epoch();
+                worker.send(req);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                let mut got_err = None;
+                loop {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    match worker.responses().recv_timeout(left) {
+                        Ok(Response::Error { epoch: e, context, message }) if e == req_epoch => {
+                            got_err = Some((context, message));
+                        }
+                        Ok(Response::Busy(false)) => break,
+                        Ok(Response::Busy(true)) => {}
+                        Ok(other) => {
+                            panic!("hostile view was not rejected for epoch {req_epoch}: {other:?}")
+                        }
+                        Err(e) => panic!("worker timed out waiting for guard error: {e}"),
+                    }
+                }
+                let (ctx, msg) = got_err.expect("expected guard error response");
+                assert_eq!(ctx, expected_ctx, "wrong context for epoch {req_epoch}: {msg}");
+            }
+        }
     }
 }

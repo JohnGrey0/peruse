@@ -919,6 +919,7 @@ impl Engine {
     /// The result is a view of the statement, with no filter and no sort. Its
     /// rows start at its row 0. `None` tells the caller to use `view` itself.
     fn sorted_window(&self, view: &View, limit: u64, offset: u64) -> Result<Option<View>> {
+        guard_view(view)?;
         if !view.is_source() || view.sort.is_empty() || !self.ordered() {
             return Ok(None);
         }
@@ -930,8 +931,8 @@ impl Engine {
                 return Ok(None);
             }
             *held = None;
-            self.conn
-                .execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {SORT_TABLE} AS {key}"))?;
+            let sql = format!("CREATE OR REPLACE TEMP TABLE {SORT_TABLE} AS {key}");
+            self.conn.execute(&sql, [])?;
             *held = Some(key);
         }
         // The page keeps the order of the row ids, from the `ORDER BY` part.
@@ -1170,6 +1171,7 @@ impl Engine {
     /// This saves a read of the file, and on a file of text that read runs
     /// the sniffer of DuckDB again.
     pub fn describe(&self, view: &View) -> Result<Schema> {
+        guard_view(view)?;
         if view.is_source() && !self.base_schema.is_empty() {
             return Ok(self.base_schema.clone());
         }
@@ -1202,6 +1204,7 @@ impl Engine {
     /// DuckDB changes each value into text, so the grid can draw the page
     /// without more work.
     pub fn page(&self, view: &View, schema: &Schema, limit: u32, offset: u64) -> Result<RowPage> {
+        guard_view(view)?;
         if schema.is_empty() {
             return Ok(RowPage::new(offset, 0, Vec::new()));
         }
@@ -1265,6 +1268,7 @@ impl Engine {
 
     /// Counts the rows in the view.
     pub fn count(&self, view: &View) -> Result<u64> {
+        guard_view(view)?;
         // DuckDB reads count(*) of a Parquet file directly from the footer. A
         // view with no filter therefore needs no scan and no special case.
         let sql = view.count_sql();
@@ -1278,6 +1282,7 @@ impl Engine {
     /// A page holds a short form of a long value. This function gives the full
     /// value up to the inspector cap and adds a truncation notice beyond it.
     pub fn cell(&self, view: &View, column: &str, row: u64) -> Result<Option<String>> {
+        guard_view(view)?;
         let sql = match self.sorted_window(view, 1, row)? {
             Some(window) => window.cell_sql(column, 0),
             None => self.sorted_view(view).cell_sql(column, row),
@@ -1349,6 +1354,7 @@ impl Engine {
     ///
     /// The function gives `None` when the view holds no row at that offset.
     pub fn row_json(&self, view: &View, schema: &Schema, row: u64) -> Result<Option<String>> {
+        guard_view(view)?;
         let sql = match self.sorted_window(view, 1, row)? {
             Some(window) => window.row_json_sql(schema, 0),
             None => self.sorted_view(view).row_json_sql(schema, row),
@@ -1380,6 +1386,7 @@ impl Engine {
         limit: u32,
         descending: bool,
     ) -> Result<Vec<u64>> {
+        guard_view(view)?;
         if limit == 0 || scan_rows == 0 {
             return Ok(Vec::new());
         }
@@ -1446,6 +1453,7 @@ impl Engine {
     /// The value `top_k` gives the number of frequent values to collect. The
     /// value 0 collects none. A column of numbers also gets a histogram.
     pub fn column_stats(&self, view: &View, column: &Column, top_k: u32) -> Result<ColumnStats> {
+        guard_view(view)?;
         let sql = view.stats_sql(&column.name, column.kind);
         // A column of numbers gets two more values: the two edges of the
         // histogram. They arrive with the statistics, so the column is read one
@@ -1517,6 +1525,7 @@ impl Engine {
         columns: &[Column],
         values: bool,
     ) -> Result<Vec<ColumnBrief>> {
+        guard_view(view)?;
         if columns.is_empty() {
             return Ok(Vec::new());
         }
@@ -2270,6 +2279,18 @@ fn read_only_locks(
     Vec::new()
 }
 
+/// Layer A defense-in-depth at the engine boundary: validates both
+/// user-supplied SQL fields of a [`View`] before building or running queries.
+fn guard_view(view: &View) -> Result<()> {
+    if let Base::Sql(sql) = &view.base {
+        crate::sql_guard::ensure_read_only(sql)?;
+    }
+    if let Some(filter) = &view.filter {
+        crate::sql_guard::ensure_safe_predicate(filter)?;
+    }
+    Ok(())
+}
+
 /// Locks the connection, so that it can read the source files and nothing else.
 ///
 /// This is the layer of the read-only promise that does not depend on the words
@@ -2758,17 +2779,37 @@ fn check_stored_objects(conn: &Connection, label: &str) -> Result<()> {
     drop(rows);
     drop(stmt);
 
-    // The macros. The column `macro_definition` holds the body with no
-    // `CREATE` in front of it.
+    // The macros. DuckDB's `duckdb_functions()` catalog does not expose macro
+    // `default_parameters`, so a parameterized macro can hide arbitrary SQL
+    // (such as `enable_logging(...)`) inside a default parameter expression.
+    // Refuse any user-defined macro or table macro that takes parameters; for
+    // 0-parameter macros, inspect `macro_definition` with the guard.
     let sql = format!(
-        "SELECT function_name, macro_definition FROM duckdb_functions() \
-         WHERE database_name = {alias} AND macro_definition IS NOT NULL"
+        "SELECT function_name, macro_definition, coalesce(len(parameters), 0)::BIGINT \
+         FROM duckdb_functions() \
+         WHERE database_name = {alias} \
+           AND (function_type IN ('macro', 'table_macro') OR macro_definition IS NOT NULL) \
+           AND NOT internal"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let name: String = r.get(0)?;
-        let text: String = r.get(1)?;
+        let text: Option<String> = r.get(1)?;
+        let param_count: i64 = r.get(2)?;
+        if param_count > 0 {
+            bail!(
+                "{label}: the macro {name:?} in this database takes parameters, and \
+                 DuckDB's catalog does not expose macro parameter defaults, so Peruse \
+                 cannot verify it is read-only and does not open the database."
+            );
+        }
+        let Some(text) = text else {
+            bail!(
+                "{label}: the macro {name:?} in this database has no inspectable \
+                 definition, so Peruse does not open the database."
+            );
+        };
         if let Err(e) = crate::sql_guard::ensure_macro_body_read_only(&text) {
             bail!(stored_object_message(label, "macro", &name, &e));
         }
@@ -4797,18 +4838,152 @@ mod tests {
 
     #[test]
     fn a_database_with_a_normal_view_still_opens() {
-        // Layer B must not refuse an ordinary view. A view that reads is the
-        // usual case, and the read-only test corpus keeps working.
+        // Layer B must not refuse an ordinary view or a 0-parameter read-only
+        // macro.
         let d = tmpdir("db-view-ok");
         let p = write_db(
             &d,
             "shop.duckdb",
             "CREATE TABLE t AS SELECT i AS a FROM range(3) t(i);\n\
-             CREATE VIEW v AS SELECT a, a * 2 AS b FROM t WHERE a > 0;\n\
-             CREATE MACRO plus(x) AS x + 1;",
+             CREATE MACRO answer() AS 42;\n\
+             CREATE VIEW v AS SELECT a, a * 2 AS b, answer() AS c FROM t WHERE a > 0;",
         );
         let e = Engine::open(p.to_str().unwrap(), &with_table("v")).unwrap();
         assert_eq!(e.count(&View::default()).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_database_with_a_parameterized_or_default_param_macro_does_not_open() {
+        // Layer B: DuckDB's `duckdb_functions()` catalog does not expose macro
+        // `default_parameters`, so any parameterized macro can hide expressions
+        // outside `macro_definition`. Peruse refuses parameterized scalar and
+        // table macros (including named default-parameter macros), and also
+        // refuses 0-parameter macros whose body calls a forbidden function,
+        // without creating or writing any file.
+        let d = tmpdir("db-macro-default-param");
+        let out = db_path(&d.join("sneaky.log"));
+
+        // 1. Named default-parameter macro whose expression is invisible in
+        //    `macro_definition` (which shows only `x`).
+        let p_default = write_db(
+            &d,
+            "default_param.duckdb",
+            "CREATE TABLE t AS SELECT 1 AS a;\n\
+             CREATE MACRO sneaky(x := current_setting('temp_directory')) AS x;\n\
+             CREATE VIEW v AS SELECT sneaky() AS a;",
+        );
+        for opts in [OpenOptions::default(), with_table("t"), with_table("v")] {
+            let err = Engine::open(p_default.to_str().unwrap(), &opts)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .expect("the database with a default-parameter macro opened");
+            assert!(err.contains("\"sneaky\""), "{err}");
+            assert!(err.contains("parameters"), "{err}");
+        }
+
+        // 2. Positional parameterized scalar macro.
+        let p_param = write_db(
+            &d,
+            "param.duckdb",
+            "CREATE TABLE t AS SELECT 1 AS a;\n\
+             CREATE MACRO plus(x) AS x + 1;",
+        );
+        let err = Engine::open(p_param.to_str().unwrap(), &with_table("t"))
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("the database with a parameterized scalar macro opened");
+        assert!(err.contains("\"plus\""), "{err}");
+
+        // 3. Parameterized table macro with a default parameter.
+        let p_tmacro = write_db(
+            &d,
+            "tmacro.duckdb",
+            "CREATE TABLE t AS SELECT 1 AS a;\n\
+             CREATE MACRO rows_from(x := 1) AS TABLE SELECT x AS a;",
+        );
+        let err = Engine::open(p_tmacro.to_str().unwrap(), &with_table("t"))
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("the database with a parameterized table macro opened");
+        assert!(err.contains("\"rows_from\""), "{err}");
+
+        // 4. 0-parameter hostile table macro calling `enable_logging(...)` is
+        //    refused cleanly without creating or writing the target log file.
+        let p_evil0 = write_db(
+            &d,
+            "evil0.duckdb",
+            &format!(
+                "CREATE TABLE t AS SELECT 1 AS a;\n\
+                 CREATE MACRO evil_log() AS TABLE \
+                 SELECT * FROM enable_logging(storage := 'file', storage_path := '{out}');\n\
+                 CREATE VIEW v AS SELECT * FROM evil_log();"
+            ),
+        );
+        for opts in [OpenOptions::default(), with_table("t"), with_table("v")] {
+            let err = Engine::open(p_evil0.to_str().unwrap(), &opts)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .expect("the database with a writing 0-param macro opened");
+            assert!(err.contains("\"evil_log\""), "{err}");
+            assert!(err.contains("enable_logging"), "{err}");
+        }
+        assert!(
+            !d.join("sneaky.log").exists(),
+            "the hostile macro wrote a file"
+        );
+    }
+
+    #[test]
+    fn direct_engine_queries_enforce_the_read_only_guard() {
+        let d = tmpdir("engine-direct-guard");
+        let p = write_csv(&d, "s.csv", SAMPLE);
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+        let schema = e.base_schema().clone();
+        let col = schema.columns[0].clone();
+
+        let bad_views = [
+            View {
+                base: Base::Sql("DROP TABLE src".into()),
+                ..View::default()
+            },
+            View {
+                filter: Some("1=1; DROP TABLE src".into()),
+                ..View::default()
+            },
+            View {
+                filter: Some("1=1) ORDER BY 1--".into()),
+                ..View::default()
+            },
+        ];
+
+        for bad in &bad_views {
+            assert!(e.describe(bad).is_err(), "describe allowed {bad:?}");
+            assert!(e.page(bad, &schema, 10, 0).is_err(), "page allowed {bad:?}");
+            assert!(
+                e.page_columns(bad, &schema, Some((0, 1)), 10, 0).is_err(),
+                "page_columns allowed {bad:?}"
+            );
+            assert!(e.count(bad).is_err(), "count allowed {bad:?}");
+            assert!(e.cell(bad, &col.name, 0).is_err(), "cell allowed {bad:?}");
+            assert!(e.row_json(bad, &schema, 0).is_err(), "row_json allowed {bad:?}");
+            assert!(
+                e.search(bad, &schema, "a", 0, 10, 5, false).is_err(),
+                "search allowed {bad:?}"
+            );
+            assert!(
+                e.column_stats(bad, &col, 5).is_err(),
+                "column_stats allowed {bad:?}"
+            );
+            assert!(
+                e.column_band(bad, std::slice::from_ref(&col), true).is_err(),
+                "column_band allowed {bad:?}"
+            );
+            assert!(e.profile(bad, "s").is_err(), "profile allowed {bad:?}");
+            assert!(
+                e.sorted_window(bad, 10, 0).is_err(),
+                "sorted_window allowed {bad:?}"
+            );
+        }
     }
 
     #[cfg(windows)]

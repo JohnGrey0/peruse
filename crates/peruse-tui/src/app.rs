@@ -3755,6 +3755,15 @@ impl App {
                 (false, true) => (Op::Eq, self.record_text(&line)),
                 (false, false) => (Op::Ne, self.record_text(&line)),
             };
+            // `row_json_sql` caps long text values at `MAX_CELL_CHARS`, just
+            // like the grid. Refuse an exact filter on a cut value instead of
+            // silently producing a 0-row filter.
+            if line.family != Family::Null
+                && value.chars().count() >= peruse_core::model::MAX_CELL_CHARS
+            {
+                self.error("value is cut short here - use f to filter on part of it");
+                return;
+            }
             let shown = crate::text::truncate(&value, 30);
             self.close_record();
             self.fset.push(Term::Cmp {
@@ -6135,5 +6144,33 @@ mod tests {
         assert!(app3.fset.conditions.is_empty());
         assert!(app3.view.filter.is_none());
         let _ = std::fs::remove_dir_all(&dir3);
+
+        // 4. Truncated top-level text value in record view refuses exact filter
+        //    with the cut-short guidance message.
+        let (mut app4, dir4) = test_app("record-truncated-filter", "id,body\n1,short\n");
+        app4.total = peruse_core::RowCount::Exact(1);
+        app4.page = peruse_core::RowPage::new(
+            0,
+            2,
+            vec![Some("1".into()), Some("short".into())],
+        );
+        app4.open_record();
+        assert_eq!(app4.mode, Mode::Record);
+        let long = "x".repeat(peruse_core::model::MAX_CELL_CHARS);
+        let row_json = format!(r#"{{"id":1,"body":"{long}"}}"#);
+        app4.record_tree = std::mem::take(&mut app4.record_tree).with_row(&row_json);
+        app4.record_sel = 1;
+        app4.on_key(&KeyEvent::new(KeyCode::Char('='), NONE));
+        assert_eq!(app4.mode, Mode::Record, "must stay in record view on truncation");
+        assert!(app4.fset.conditions.is_empty());
+        assert!(app4.view.filter.is_none());
+        let status = app4.status.as_ref().expect("expected truncation status message");
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(
+            status.text.contains("value is cut short here"),
+            "unexpected status: {}",
+            status.text
+        );
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 }
