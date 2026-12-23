@@ -359,6 +359,10 @@ pub struct Engine {
     // read, so the field is dead code to the compiler.
     #[allow(dead_code)]
     locks: Vec<std::fs::File>,
+    /// Temporary directory created for this engine, cleaned up after `conn`
+    /// drops so DuckDB releases all spill files first.
+    #[allow(dead_code)]
+    temp_dir: TempDirGuard,
 }
 
 /// What the DuckDB CSV sniffer found about a file.
@@ -398,14 +402,10 @@ impl CsvSniff {
 /// Normalizes a path for DuckDB.
 ///
 /// On Windows, `tidy_path` removes the verbatim `\\?\` prefix and changes
-/// backslashes to forward slashes. On other systems, backslashes become
-/// forward slashes so DuckDB does not read them as escapes.
+/// backslashes to forward slashes. On other systems, a backslash is an
+/// ordinary character of a file name, so `tidy_path` leaves the path as it is.
 fn db_path(p: &Path) -> String {
-    if cfg!(windows) {
-        source::tidy_path(p)
-    } else {
-        p.to_string_lossy().replace('\\', "/")
-    }
+    source::tidy_path(p)
 }
 
 /// Gives `true` when a compressed JSON file nests deeper than
@@ -567,8 +567,10 @@ impl Engine {
     /// the view `src`. It then reads the schema. A bad path or a bad option
     /// therefore gives an error here, and not at the first page request.
     pub fn open(input: &str, opts: &OpenOptions) -> Result<Engine> {
+        // Declared before `conn` so `conn` drops first on early error returns.
+        let tmp = TempDirGuard::new();
         let conn = Connection::open_in_memory().context("starting DuckDB")?;
-        let tmp = configure(&conn, opts)?;
+        configure(&conn, opts, tmp.path())?;
 
         let files = resolve_files(&conn, input)?;
         if files.is_empty() {
@@ -578,7 +580,7 @@ impl Engine {
         // From here, the connection can reach these files and its own
         // temporary directory, and nothing else. The function `glob()` stops
         // when the lock is on, so the lock comes after `resolve_files`.
-        lock_down(&conn, &files, format == Format::DuckDb, &tmp)?;
+        lock_down(&conn, &files, format == Format::DuckDb, tmp.path())?;
         let bytes = files
             .iter()
             .filter_map(|f| std::fs::metadata(f).ok())
@@ -633,7 +635,7 @@ impl Engine {
         // attaches it and points the view `src` at one of its tables. Each
         // other part of Peruse then works with no change.
         if src.format == Format::DuckDb {
-            return Engine::open_database(conn, src, opts);
+            return Engine::open_database(conn, src, opts, tmp);
         }
 
         // The build of DuckDB inside Peruse holds the readers for Parquet,
@@ -702,6 +704,7 @@ impl Engine {
             ordered: OnceLock::new(),
             sort_table: Mutex::new(None),
             locks,
+            temp_dir: tmp,
         };
 
         // A file of text and a file of JSON hold no schema. DuckDB therefore
@@ -761,7 +764,12 @@ impl Engine {
     /// anywhere else: the storage engine of DuckDB refuses each write to the
     /// file, so the promise does not rest on the guard over the words of a
     /// statement.
-    fn open_database(conn: Connection, mut src: Source, opts: &OpenOptions) -> Result<Engine> {
+    fn open_database(
+        conn: Connection,
+        mut src: Source,
+        opts: &OpenOptions,
+        tmp: TempDirGuard,
+    ) -> Result<Engine> {
         attach_database(&conn, &src)?;
         // Layer B of the read-only promise. A `.duckdb` file can hold a view or
         // a macro whose SQL writes a file. DuckDB runs that SQL when Peruse
@@ -792,6 +800,7 @@ impl Engine {
             ordered: OnceLock::new(),
             sort_table: Mutex::new(None),
             locks,
+            temp_dir: tmp,
         };
         // Read the schema now, in the same way as for a file. A name that the
         // database does not hold therefore gives an error here.
@@ -1581,8 +1590,14 @@ impl Engine {
             return Ok(None); // each value in the column is NULL
         };
         // A column with one value only has no distribution to draw. A column
-        // of infinite values gives a bucket width that is not a number.
-        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        // of infinite values, or of finite values whose difference overflows
+        // or underflows `f64`, gives a bucket width that is not finite or zero.
+        if bins == 0 || !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Ok(None);
+        }
+        let span = hi - lo;
+        let width = span / f64::from(bins);
+        if !span.is_finite() || !width.is_finite() || width <= 0.0 {
             return Ok(None);
         }
 
@@ -2121,16 +2136,12 @@ impl Engine {
 }
 
 /// Applies the options to the connection before the engine reads any data.
-///
-/// The function gives the temporary directory that it chose, because
-/// [`lock_down`] must let DuckDB write there and nowhere else.
-fn configure(conn: &Connection, opts: &OpenOptions) -> Result<PathBuf> {
+fn configure(conn: &Connection, opts: &OpenOptions, tmp: &Path) -> Result<()> {
     let threads = opts.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
     });
-    let tmp = temp_dir_for_engine();
     // The two extension options are necessary for the read-only promise.
     //
     // The bundled DuckDB build sets `autoinstall` and `autoload` to true. A
@@ -2149,7 +2160,7 @@ fn configure(conn: &Connection, opts: &OpenOptions) -> Result<PathBuf> {
          SET enable_progress_bar = false;\n\
          SET preserve_insertion_order = true;\n\
          SET temp_directory = {};\n",
-        quote_str(&db_path(&tmp))
+        quote_str(&db_path(tmp))
     );
     if let Some(limit) = &opts.memory_limit {
         setup.push_str(&format!("SET memory_limit = {};\n", quote_str(limit)));
@@ -2182,7 +2193,7 @@ fn configure(conn: &Connection, opts: &OpenOptions) -> Result<PathBuf> {
     let _ = conn.execute_batch(&format!(
         "SET late_materialization_max_rows = {LATE_MATERIALIZATION_ROWS};"
     ));
-    Ok(tmp)
+    Ok(())
 }
 
 /// The settings that the settings page of Peruse changes while the engine runs.
@@ -2332,6 +2343,76 @@ fn explain_lock(e: anyhow::Error) -> anyhow::Error {
     )
 }
 
+/// Marker file written inside each Peruse engine temporary directory.
+///
+/// Cleanup only removes directories that hold this marker as a regular
+/// non-symlink file, so an unrelated directory or a link planted under the
+/// temporary parent is never deleted.
+const TEMP_MARKER: &str = ".peruse-temp";
+
+/// Gives `true` when `parent` is a real directory owned by the current user
+/// (on Unix) and not a symbolic link or junction.
+fn is_safe_temp_parent(parent: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
+    true
+}
+
+/// Gives `true` when `dir` is a real directory directly below `parent` that
+/// holds [`TEMP_MARKER`] as a regular non-symlink file.
+fn is_peruse_temp_dir(parent: &Path, dir: &Path) -> bool {
+    if dir.parent() != Some(parent) || !crate::cache::is_real_dir(dir) {
+        return false;
+    }
+    std::fs::symlink_metadata(dir.join(TEMP_MARKER))
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+}
+
+/// Removes one marked Peruse temporary directory without following links.
+fn remove_marked_temp_dir(dir: &Path) {
+    if !crate::cache::is_real_dir(dir) {
+        return;
+    }
+    let has_marker = std::fs::symlink_metadata(dir.join(TEMP_MARKER))
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    if !has_marker {
+        return;
+    }
+    let _ = crate::cache::remove_tree_no_follow(dir);
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Owns the temporary directory of one engine and removes it when dropped.
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new() -> Self {
+        Self(temp_dir_for_engine())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        remove_marked_temp_dir(&self.0);
+    }
+}
+
 /// Gives a temporary directory that belongs to one engine only.
 ///
 /// DuckDB names its temporary files with a counter that starts at zero in each
@@ -2342,26 +2423,44 @@ fn explain_lock(e: anyhow::Error) -> anyhow::Error {
 /// directory, and the files of the other engine go with them. Two Peruse
 /// windows on two large files are enough to cause this.
 ///
-/// Each engine therefore gets a directory of its own below the directory
-/// `peruse` in the temporary directory of the system. DuckDB makes that
-/// directory only when a query writes to the disk, and it deletes it when the
-/// engine closes. Peruse makes the parent, because DuckDB makes one level only.
-///
-/// A process that stops before the engine closes leaves its directory, with
-/// each block in it. A kill during a large sort can leave some gigabytes. The
-/// first engine of each process therefore removes each directory of a process
+/// Each engine therefore gets a directory of its own below a user-owned
+/// temporary parent, marked with [`TEMP_MARKER`]. A process that stops before
+/// the engine closes leaves its directory, with each block in it. The first
+/// engine of each process therefore removes each marked directory of a process
 /// that is not alive. Refer to [`remove_dirs_of_ended_engines`].
 fn temp_dir_for_engine() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     static CLEAN: std::sync::Once = std::sync::Once::new();
-    let parent = std::env::temp_dir().join("peruse");
-    // A parent that Peruse cannot make is not a reason to stop. DuckDB then
-    // gives its own message when a query needs the disk.
-    let _ = std::fs::create_dir_all(&parent);
-    CLEAN.call_once(|| remove_dirs_of_ended_engines(&parent, std::process::id(), process_alive));
+    let parent = crate::dirs::cache_dir()
+        .map(|d| d.join("temp"))
+        .unwrap_or_else(|| std::env::temp_dir().join("peruse"));
+    if std::fs::symlink_metadata(&parent).is_err() {
+        // A parent that Peruse cannot make is not a reason to stop. DuckDB
+        // then gives its own message when a query needs the disk.
+        let _ = std::fs::create_dir_all(&parent);
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!("{}-{n}", std::process::id()))
+    let dir = if is_safe_temp_parent(&parent) {
+        CLEAN.call_once(|| {
+            remove_dirs_of_ended_engines(&parent, std::process::id(), process_alive);
+        });
+        parent.join(format!("{}-{n}", std::process::id()))
+    } else {
+        // Untrusted parent (for example a link or a directory owned by another
+        // user): never clean inside it and never create a subdirectory there.
+        std::env::temp_dir().join(format!("peruse-{}-{n}", std::process::id()))
+    };
+    if std::fs::symlink_metadata(&dir).is_err() {
+        let _ = std::fs::create_dir(&dir);
+    }
+    if crate::cache::is_real_dir(&dir) {
+        let marker = dir.join(TEMP_MARKER);
+        if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::write(&marker, b"peruse engine temporary directory\n");
+        }
+    }
+    dir
 }
 
 /// Removes each directory `<pid>-<n>` below `parent` that no live engine uses.
@@ -2369,9 +2468,12 @@ fn temp_dir_for_engine() -> PathBuf {
 /// The function runs before the first engine of this process gets its
 /// directory, so a directory with the number `me` is from an earlier process
 /// that had the same number. A directory of a live process stays: its engine
-/// can need each block in it. A name of another form is not a directory of
-/// Peruse, and it stays.
+/// can need each block in it. A directory without [`TEMP_MARKER`], a link, or
+/// an entry under an untrusted `parent` stays untouched.
 fn remove_dirs_of_ended_engines(parent: &Path, me: u32, alive: impl Fn(u32) -> bool) {
+    if !is_safe_temp_parent(parent) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
@@ -2383,8 +2485,10 @@ fn remove_dirs_of_ended_engines(parent: &Path, me: u32, alive: impl Fn(u32) -> b
         let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), n.parse::<u64>()) else {
             continue;
         };
-        if (pid == me || !alive(pid)) && entry.path().is_dir() {
-            let _ = std::fs::remove_dir_all(entry.path());
+        let path = entry.path();
+        if (pid == me || !alive(pid)) && is_peruse_temp_dir(parent, &path) {
+            let _ = crate::cache::remove_tree_no_follow(&path);
+            let _ = std::fs::remove_dir(&path);
         }
     }
 }
@@ -2428,7 +2532,10 @@ fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
     let mut rows = stmt.query([&pattern])?;
     let mut files = Vec::new();
     while let Some(r) = rows.next()? {
-        files.push(PathBuf::from(r.get::<_, String>(0)?));
+        let p = PathBuf::from(r.get::<_, String>(0)?);
+        if p.is_file() {
+            files.push(p);
+        }
     }
     files.sort();
     Ok(files)
@@ -2449,9 +2556,10 @@ fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
 /// for each processor, which is what `--memory-limit` and `--threads` exist to
 /// stop.
 pub fn database_tables(path: &Path, opts: &OpenOptions) -> Result<Vec<DbTable>> {
+    let tmp = TempDirGuard::new();
     let conn = Connection::open_in_memory().context("starting DuckDB")?;
-    let tmp = configure(&conn, opts)?;
-    lock_down(&conn, &[path.to_path_buf()], true, &tmp)?;
+    configure(&conn, opts, tmp.path())?;
+    lock_down(&conn, &[path.to_path_buf()], true, tmp.path())?;
     let label = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -4219,8 +4327,12 @@ mod tests {
         let d = tmpdir("temp-left");
         for name in ["100-0", "100-1", "200-0", "300-2", "notes", "7-x"] {
             std::fs::create_dir_all(d.join(name)).unwrap();
+            std::fs::write(d.join(name).join(TEMP_MARKER), "marker").unwrap();
             std::fs::write(d.join(name).join("duckdb_temp_storage_S256K-0.tmp"), "b").unwrap();
         }
+        // A `<pid>-<n>` directory without the Peruse marker must not be deleted.
+        std::fs::create_dir_all(d.join("500-0")).unwrap();
+        std::fs::write(d.join("500-0").join("keep.txt"), "keep").unwrap();
         std::fs::write(d.join("400-0"), "a file and not a directory").unwrap();
         // The process 200 is alive. This process is 300.
         remove_dirs_of_ended_engines(&d, 300, |pid| pid == 200);
@@ -4229,9 +4341,82 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["200-0", "400-0", "7-x", "notes"]);
+        assert_eq!(left, ["200-0", "400-0", "500-0", "7-x", "notes"]);
+        assert!(d.join("500-0").join("keep.txt").is_file());
 
         assert!(process_alive(std::process::id()), "this process is alive");
+    }
+
+    #[test]
+    fn temp_dir_cleanup_never_follows_symlinks_or_junctions() {
+        let d = tmpdir("temp-links");
+        let parent = d.join("parent");
+        let outside = d.join("outside");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "do not delete").unwrap();
+        std::fs::write(outside.join(TEMP_MARKER), "marker").unwrap();
+
+        let make_dir_link = |link: &Path, target: &Path| {
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "could not make a junction for the test");
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }
+        };
+
+        // 1. A symlink/junction child `<pid>-<n>` inside `parent` is untouched.
+        let child_link = parent.join("100-0");
+        make_dir_link(&child_link, &outside);
+
+        // 2. A marked real child containing an inner link to `outside` removes
+        //    only the inner link and leaves `outside/secret.txt` intact.
+        let real_child = parent.join("101-0");
+        std::fs::create_dir_all(&real_child).unwrap();
+        std::fs::write(real_child.join(TEMP_MARKER), "marker").unwrap();
+        make_dir_link(&real_child.join("escape"), &outside);
+
+        remove_dirs_of_ended_engines(&parent, 999, |_| false);
+        assert!(
+            std::fs::symlink_metadata(&child_link).is_ok(),
+            "linked child directory must not be deleted"
+        );
+        assert!(
+            !real_child.exists(),
+            "real marked child should be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "do not delete",
+            "temp cleanup followed a link into outside"
+        );
+
+        // 3. A symlink/junction `parent` is rejected before touching any child.
+        let linked_parent = d.join("linked-parent");
+        let target_parent = d.join("target-parent");
+        let marked_inside = target_parent.join("102-0");
+        std::fs::create_dir_all(&marked_inside).unwrap();
+        std::fs::write(marked_inside.join(TEMP_MARKER), "marker").unwrap();
+        std::fs::write(marked_inside.join("keep.txt"), "stay").unwrap();
+        make_dir_link(&linked_parent, &target_parent);
+
+        remove_dirs_of_ended_engines(&linked_parent, 999, |_| false);
+        assert!(
+            marked_inside.join("keep.txt").is_file(),
+            "cleanup followed a symlink parent"
+        );
+
+        let _ = std::fs::remove_dir(&child_link).or_else(|_| std::fs::remove_file(&child_link));
+        let _ = std::fs::remove_dir(&linked_parent).or_else(|_| std::fs::remove_file(&linked_parent));
     }
 
     #[test]
@@ -5586,6 +5771,63 @@ mod tests {
         let got = e.cell(&view, "big", 0).unwrap().unwrap();
         assert!(got.contains("[truncated at "), "missing notice: len={}", got.len());
         assert!(got.starts_with("aaaa"));
+    }
+
+    #[test]
+    fn histogram_skips_extreme_double_ranges_without_inf_sql() {
+        let d = tmpdir("extreme-double-hist");
+        let p = write_csv(&d, "s.csv", "x\n1.0\n2.0\n");
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+        let view = View::default();
+        // Overflowing span (`1e308 - (-1e308) == inf`) must return Ok(None)
+        // instead of emitting `inf` into SQL.
+        assert!(
+            e.histogram(&view, "x", (Some(-1e308), Some(1e308)), 24)
+                .unwrap()
+                .is_none()
+        );
+        // Subnormal width underflowing to 0.0 must return Ok(None) instead of
+        // dividing by zero in SQL.
+        assert!(
+            e.histogram(&view, "x", (Some(0.0), Some(f64::from_bits(1))), 24)
+                .unwrap()
+                .is_none()
+        );
+        // Zero bins must return Ok(None).
+        assert!(e.histogram(&view, "x", (Some(0.0), Some(10.0)), 0).unwrap().is_none());
+        // Normal finite range still computes a histogram.
+        assert!(e.histogram(&view, "x", (Some(1.0), Some(2.0)), 4).unwrap().is_some());
+    }
+
+    #[test]
+    fn search_works_when_a_column_is_named_off() {
+        let d = tmpdir("col-named-off");
+        let p = write_csv(&d, "s.csv", "off,label\nalpha,one\nbeta,two\n");
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+        let schema = e.describe(&View::default()).unwrap();
+        let hits = e
+            .search(&View::default(), &schema, "beta", 0, 10, 10, false)
+            .expect("search must work when a column is named `off`");
+        assert_eq!(hits, vec![1]);
+    }
+
+    #[test]
+    fn resolve_files_glob_filters_out_subdirectories() {
+        let d = tmpdir("glob-dirs");
+        let sub = d.join("nested.csv");
+        std::fs::create_dir_all(&sub).unwrap();
+        let real = write_csv(&d, "real.csv", "id\n1\n");
+        let conn = Connection::open_in_memory().unwrap();
+        let pattern = format!("{}/*.csv", db_path(&d));
+        let got = resolve_files(&conn, &pattern).unwrap();
+        assert_eq!(got.len(), 1, "glob must skip directory matches: {got:?}");
+        assert_eq!(got[0].file_name(), real.file_name());
+    }
+
+    #[test]
+    fn db_path_matches_tidy_path() {
+        let p = Path::new(r"/data/back\slash.csv");
+        assert_eq!(db_path(p), source::tidy_path(p));
     }
 
 }

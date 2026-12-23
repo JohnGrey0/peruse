@@ -622,16 +622,65 @@ fn enable_paste() -> bool {
     true
 }
 
+/// Restores the terminal on drop so raw mode, alternate screen, mouse capture
+/// and bracketed paste are always torn down even on early `?` returns.
+pub(crate) struct TerminalGuard {
+    mouse: bool,
+    paste: bool,
+}
+
+impl TerminalGuard {
+    /// Initializes ratatui's terminal and returns it paired with a drop guard.
+    pub(crate) fn init() -> (ratatui::DefaultTerminal, Self) {
+        let terminal = ratatui::init();
+        (
+            terminal,
+            Self {
+                mouse: false,
+                paste: false,
+            },
+        )
+    }
+
+    /// Enables mouse capture and marks it for teardown on drop.
+    pub(crate) fn enable_mouse(&mut self) {
+        if enable_mouse() {
+            self.mouse = true;
+        }
+    }
+
+    /// Enables bracketed paste and marks it for teardown on drop.
+    pub(crate) fn enable_paste(&mut self) {
+        if enable_paste() {
+            self.paste = true;
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.paste {
+            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        }
+        if self.mouse {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        }
+        ratatui::restore();
+    }
+}
+
 /// Draws the frames and reads the events until the user quits.
 fn run(application: &mut App, mouse: bool) -> Result<()> {
     let depth = Depth::detect();
-    let mut terminal = ratatui::init();
-    let mouse = mouse && enable_mouse();
+    let (mut terminal, mut guard) = TerminalGuard::init();
+    if mouse {
+        guard.enable_mouse();
+    }
     // The terminal then sends a paste as one event. Without it, a statement in
     // more than one line arrives as keys, and its first line break runs the
     // prompt. Refer to `App::on_paste`. A terminal that does not know the
     // request ignores it, and the paste then arrives as keys, as before.
-    let paste = enable_paste();
+    guard.enable_paste();
 
     // A read from the terminal blocks. The reads therefore run on their own
     // thread, and each event arrives as a message. The engine responses
@@ -656,7 +705,7 @@ fn run(application: &mut App, mouse: bool) -> Result<()> {
     // events. A frame for each of them would spend the processor of the user to
     // draw the same screen again.
     let mut dirty = true;
-    let result = loop {
+    loop {
         if dirty {
             if let Err(e) = terminal.draw(|f| ui::draw(f, application, depth)) {
                 break Err(e.into());
@@ -692,16 +741,7 @@ fn run(application: &mut App, mouse: bool) -> Result<()> {
                 }
             }
         }
-    };
-
-    if paste {
-        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     }
-    if mouse {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
-    }
-    ratatui::restore();
-    result
 }
 
 /// Gives one terminal event to the application.

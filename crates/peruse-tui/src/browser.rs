@@ -379,7 +379,11 @@ impl Browser {
     /// Gives the entry under the cursor.
     pub fn selected(&self) -> Option<Entry> {
         let cache = self.ensure_cache();
-        let row_idx = *cache.item_rows.get(self.sel)?;
+        if cache.item_rows.is_empty() {
+            return None;
+        }
+        let idx = self.sel.min(cache.item_rows.len() - 1);
+        let row_idx = cache.item_rows[idx];
         self.entry_for(&cache.rows[row_idx]).cloned()
     }
 
@@ -419,7 +423,14 @@ impl Browser {
     fn go_to(&mut self, dir: PathBuf) {
         // Keep the path short, normalized, and without `..` or `\\?\`.
         let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
-        self.dir = PathBuf::from(peruse_core::source::tidy_path(&canon));
+        #[cfg(windows)]
+        {
+            self.dir = PathBuf::from(peruse_core::source::tidy_path(&canon));
+        }
+        #[cfg(not(windows))]
+        {
+            self.dir = canon;
+        }
         self.find.clear();
         self.finding = false;
         self.read_dir();
@@ -443,6 +454,7 @@ impl Browser {
                 if let Some(rest) = self.ghost() {
                     let full = format!("{}{rest}", self.find.text());
                     self.find.set(&full);
+                    self.sel = 0;
                 }
                 return;
             }
@@ -984,21 +996,22 @@ fn mouse_wanted() -> bool {
 
 /// Draws the chooser and reads the events until the user chooses or leaves.
 fn run(b: &mut Browser, theme: &Theme) -> anyhow::Result<Option<Entry>> {
-    use ratatui::crossterm::event::{self, DisableMouseCapture, Event};
-    use ratatui::crossterm::execute;
+    use ratatui::crossterm::event::{self, Event};
 
     let depth = Depth::detect();
-    let mut terminal = ratatui::init();
+    let (mut terminal, mut guard) = crate::TerminalGuard::init();
     // The application turns the mouse on in the same way, and it puts back the
     // hook that a panic needs. One function therefore holds that rule.
-    let mouse = mouse_wanted() && crate::enable_mouse();
+    if mouse_wanted() {
+        guard.enable_mouse();
+    }
 
     // Draw only after something changed. With the mouse on, the terminal
     // reports each movement of the pointer, and the chooser does nothing with
     // those events. A frame for each of them would spend the processor of the
     // user to draw the same screen again. The main program keeps the same rule.
     let mut dirty = true;
-    let result = loop {
+    loop {
         if dirty
             && let Err(e) = terminal.draw(|f| {
                 if let Some(pos) = draw(f, b, theme, depth) {
@@ -1006,13 +1019,13 @@ fn run(b: &mut Browser, theme: &Theme) -> anyhow::Result<Option<Entry>> {
                 }
             })
         {
-            break Err(e.into());
+            return Err(e.into());
         }
         if b.quit {
-            break Ok(None);
+            return Ok(None);
         }
         if let Some(e) = b.chosen.clone() {
-            break Ok(Some(e));
+            return Ok(Some(e));
         }
         dirty = false;
         match event::read() {
@@ -1027,15 +1040,9 @@ fn run(b: &mut Browser, theme: &Theme) -> anyhow::Result<Option<Entry>> {
             // A terminal of a new size needs the whole screen again.
             Ok(Event::Resize(_, _)) => dirty = true,
             Ok(_) => {}
-            Err(e) => break Err(e.into()),
+            Err(e) => return Err(e.into()),
         }
-    };
-
-    if mouse {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
-    ratatui::restore();
-    result
 }
 
 #[cfg(test)]
@@ -1826,5 +1833,24 @@ mod render_tests {
             .unwrap();
             b.on_key(&key(KeyCode::Esc));
         }
+    }
+
+    #[test]
+    fn tab_completion_resets_selection_and_selected_clamps_out_of_bounds() {
+        let d = sample("tab-sel");
+        let mut b = Browser::new(d, &Config::default());
+        assert!(b.items().len() >= 2);
+        // Move selection down, then enter find mode and complete with Tab.
+        b.sel = b.items().len() - 1;
+        b.on_key(&key(KeyCode::Char('/')));
+        b.on_key(&key(KeyCode::Char('a')));
+        b.sel = 50; // artificially out of bounds
+        assert!(
+            b.selected().is_some(),
+            "selected() must clamp an out-of-bounds index to the visible list"
+        );
+        b.on_key(&key(KeyCode::Tab));
+        assert_eq!(b.sel, 0, "Tab ghost completion must reset sel to 0");
+        assert!(b.selected().is_some());
     }
 }

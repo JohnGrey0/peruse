@@ -44,17 +44,20 @@ fn kv(buf: &mut Buffer, area: Rect, y: u16, label: &str, value: &str, p: &Paint,
         lw,
         p.on(t.dim, t.bg),
     );
-    let vw = (area.width as usize).saturating_sub(lw + 1);
-    // The smallest value and the largest value of a column come from the
-    // data, and a value can hold a line end or a tab. The grid writes such a
-    // character as a visible mark, and the panel must say the same.
-    buf.set_stringn(
-        area.x + lw as u16 + 1,
-        y,
-        text::truncate(&text::sanitize(value), vw),
-        vw,
-        p.on(t.fg, t.bg),
-    );
+    let vx = area.x.saturating_add(lw as u16).saturating_add(1);
+    let vw = area.right().saturating_sub(vx) as usize;
+    if vw > 0 {
+        // The smallest value and the largest value of a column come from the
+        // data, and a value can hold a line end or a tab. The grid writes such
+        // a character as a visible mark, and the panel must say the same.
+        buf.set_stringn(
+            vx,
+            y,
+            text::truncate(&text::sanitize(value), vw),
+            vw,
+            p.on(t.fg, t.bg),
+        );
+    }
 }
 
 /// Gives the end of a text that fits in `w` columns, with an ellipsis in
@@ -338,7 +341,12 @@ pub fn draw_meta(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) {
             p.bg(bg),
         );
 
-        let name_w = (inner.width as usize).saturating_sub(20).max(6);
+        let inner_w = inner.width as usize;
+        if inner_w == 0 {
+            y += 1;
+            continue;
+        }
+        let name_w = inner_w.saturating_sub(20).max(6).min(inner_w);
         let style = crate::grid::kind_color(t, row.kind);
         let name_style = if focused {
             p.bold(p.on(style, bg))
@@ -348,11 +356,12 @@ pub fn draw_meta(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) {
         // A field of a structure moves to the right, so the eye sees that it
         // belongs to the column above it.
         let label = format!("{}{}", "  ".repeat(row.depth), row.name);
+        let name_max = name_w.min(inner.right().saturating_sub(inner.x) as usize);
         buf.set_stringn(
             inner.x,
             y,
-            text::fit(&label, name_w, Align::Left),
-            name_w,
+            text::fit(&label, name_max, Align::Left),
+            name_max,
             name_style,
         );
 
@@ -371,14 +380,17 @@ pub fn draw_meta(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) {
             .map(|nulls| format!("{:.0}% null", nulls as f64 * 100.0 / num_rows as f64));
 
         let right = nulls.unwrap_or_else(|| row.short_type.clone());
-        let rw = (inner.width as usize).saturating_sub(name_w + 1);
-        buf.set_stringn(
-            inner.x + name_w as u16 + 1,
-            y,
-            text::fit(&right, rw, Align::Right),
-            rw,
-            p.on(t.dim, bg),
-        );
+        let rx = inner.x.saturating_add(name_max as u16).saturating_add(1);
+        let rw = inner.right().saturating_sub(rx) as usize;
+        if rw > 0 {
+            buf.set_stringn(
+                rx,
+                y,
+                text::fit(&right, rw, Align::Right),
+                rw,
+                p.on(t.dim, bg),
+            );
+        }
         y += 1;
     }
 
@@ -544,29 +556,39 @@ pub fn draw_stats(buf: &mut Buffer, area: Rect, app: &App, p: &Paint) {
                 None => p.on(t.null, t.bg),
                 Some(_) => p.on(t.fg, t.bg),
             };
+            let inner_w = inner.width as usize;
+            if inner_w == 0 {
+                y += 1;
+                continue;
+            }
             let count = human_count(*n);
+            let count_w = text::width(&count);
             let bar_w = 10usize;
-            let name_w = (inner.width as usize)
-                .saturating_sub(bar_w + text::width(&count) + 2)
-                .max(4);
+            let name_w = inner_w
+                .saturating_sub(bar_w + count_w + 2)
+                .max(4)
+                .min(inner_w);
+            let name_max = name_w.min(inner.right().saturating_sub(inner.x) as usize);
 
             buf.set_stringn(
                 inner.x,
                 y,
-                text::fit(&label, name_w, Align::Left),
-                name_w,
+                text::fit(&label, name_max, Align::Left),
+                name_max,
                 label_style,
             );
-            let filled = ((*n as f64 / max as f64) * bar_w as f64).round() as usize;
-            let bar = format!("{}{}", "▇".repeat(filled), " ".repeat(bar_w - filled));
-            buf.set_stringn(inner.x + name_w as u16 + 1, y, &bar, bar_w, p.on(t.accent, t.bg));
-            buf.set_stringn(
-                inner.x + name_w as u16 + bar_w as u16 + 2,
-                y,
-                &count,
-                text::width(&count),
-                p.on(t.dim, t.bg),
-            );
+            let bar_x = inner.x.saturating_add(name_max as u16).saturating_add(1);
+            let bar_max = bar_w.min(inner.right().saturating_sub(bar_x) as usize);
+            if bar_max > 0 {
+                let filled = ((*n as f64 / max as f64) * bar_w as f64).round() as usize;
+                let bar = format!("{}{}", "▇".repeat(filled), " ".repeat(bar_w - filled));
+                buf.set_stringn(bar_x, y, &bar, bar_max, p.on(t.accent, t.bg));
+            }
+            let count_x = bar_x.saturating_add(bar_w as u16).saturating_add(1);
+            let count_max = count_w.min(inner.right().saturating_sub(count_x) as usize);
+            if count_max > 0 {
+                buf.set_stringn(count_x, y, &count, count_max, p.on(t.dim, t.bg));
+            }
             y += 1;
         }
     }
@@ -683,5 +705,71 @@ mod tests {
     fn a_count_above_the_height_of_a_screen_stays_inside_a_u16() {
         assert_eq!(as_rows(12), 12);
         assert_eq!(as_rows(usize::MAX), u16::MAX);
+    }
+
+    #[test]
+    fn narrow_meta_and_stats_panels_never_overwrite_right_border() {
+        let dir = std::env::temp_dir().join("peruse-narrow-panels");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("s.csv");
+        std::fs::write(&csv, "long_column_name\nalpha\nalpha\nbeta\n").unwrap();
+        let engine = peruse_core::Engine::open(
+            csv.to_str().unwrap(),
+            &peruse_core::OpenOptions::default(),
+        )
+        .unwrap();
+        let meta = engine.file_meta().unwrap();
+        let schema = engine.describe(&peruse_core::View::default()).unwrap();
+        let stats = engine
+            .column_stats(&peruse_core::View::default(), &schema.columns[0], 5)
+            .unwrap();
+        let (worker, opened) = peruse_core::Worker::spawn(
+            csv.to_str().unwrap(),
+            peruse_core::OpenOptions::default(),
+        )
+        .unwrap();
+        let mut app = App::new(
+            worker,
+            opened,
+            peruse_core::theme::builtin("peruse-dark").unwrap(),
+            false,
+        );
+        app.schema = schema;
+        app.meta = Some(meta);
+        app.on_response(peruse_core::Response::Stats {
+            epoch: app.epoch(),
+            stats: Box::new(stats),
+        });
+        let p = Paint::new(crate::colors::Depth::True);
+
+        // Draw into narrow widths inside a wider buffer so we can check both
+        // the right border of the panel and the cell immediately outside it.
+        for width in [2u16, 4, 6, 8, 12, 18] {
+            let full = Rect::new(0, 0, width + 4, 20);
+            let panel = Rect::new(0, 0, width, 20);
+            for kind in ["meta", "stats"] {
+                let mut buf = Buffer::empty(full);
+                if kind == "meta" {
+                    draw_meta(&mut buf, panel, &app, &p);
+                } else {
+                    draw_stats(&mut buf, panel, &app, &p);
+                }
+                let border_x = panel.right() - 1;
+                for y in 1..panel.height - 1 {
+                    assert_eq!(
+                        buf[(border_x, y)].symbol(),
+                        "│",
+                        "{kind} overwrote right border at width={width}, y={y}"
+                    );
+                    assert_eq!(
+                        buf[(border_x + 1, y)].symbol(),
+                        " ",
+                        "{kind} wrote past panel boundary at width={width}, y={y}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

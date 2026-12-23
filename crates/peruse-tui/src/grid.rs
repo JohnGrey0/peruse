@@ -113,7 +113,7 @@ pub fn layout(app: &mut App, area: Rect) -> Layout {
         .sum();
     while app.left_col > 0 {
         let more = rest + u32::from(width_of(vis[app.left_col - 1])) + u32::from(GAP);
-        if more - u32::from(GAP) > u32::from(avail) {
+        if more - u32::from(GAP) >= u32::from(avail) {
             break;
         }
         rest = more;
@@ -282,16 +282,27 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App, p: &Paint) {
             }
 
             let r = (abs - app.page.offset) as usize;
-            let (raw, style) = match app.page.cell(r, ci) {
+            let cell = app.page.cell(r, ci);
+            let (raw, style) = match cell {
                 None => ("NULL".to_string(), p.on(t.null, bg)),
                 Some(v) => (text::sanitize(v), p.on(kind_color(&t, col.kind), bg)),
             };
             let style = if is_cursor_cell { p.bold(style) } else { style };
-            let shown = text::fit(&raw, w as usize, col.kind.align());
+            let align = col.kind.align();
+            let truncated = text::truncate(&raw, w as usize);
+            let pad = (w as usize).saturating_sub(text::width(&truncated));
+            let shown = match align {
+                Align::Left => format!("{truncated}{}", " ".repeat(pad)),
+                Align::Right => format!("{}{truncated}", " ".repeat(pad)),
+            };
             buf.set_stringn(area.x + x, y, &shown, w as usize, style);
 
-            if !app.needle.is_empty() {
-                highlight(buf, area.x + x, y, w, &shown, &app.needle, match_style);
+            if cell.is_some() && !app.needle.is_empty() {
+                let (text_x, text_w) = match align {
+                    Align::Left => (area.x + x, w),
+                    Align::Right => (area.x + x + pad as u16, w.saturating_sub(pad as u16)),
+                };
+                highlight(buf, text_x, y, text_w, &truncated, &app.needle, match_style);
             }
         }
 
@@ -965,6 +976,117 @@ mod tests {
         let col = Column::new("c", "VARCHAR", true);
         let line = range_line(&col, &brief(10, 10, 2, "a\nb", "z"), 20);
         assert!(!line.contains('\n'), "got {line:?}");
+    }
+
+    #[test]
+    fn backfill_keeps_cursor_column_visible_at_exact_avail_width() {
+        let dir = std::env::temp_dir().join("peruse-grid-exact-width");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("s.csv");
+        std::fs::write(&csv, "a,b,c\n1,2,3\n").unwrap();
+        let (worker, opened) = peruse_core::Worker::spawn(
+            csv.to_str().unwrap(),
+            peruse_core::OpenOptions::default(),
+        )
+        .unwrap();
+        let mut app = App::new(
+            worker,
+            opened,
+            peruse_core::theme::builtin("peruse-dark").unwrap(),
+            false,
+        );
+        app.schema = peruse_core::Schema {
+            columns: vec![
+                Column::new("a", "BIGINT", true),
+                Column::new("b", "BIGINT", true),
+                Column::new("c", "BIGINT", true),
+            ],
+        };
+        app.widths = vec![10, 10, 10];
+        app.hidden = vec![false, false, false];
+        app.cursor_col = 2;
+        app.left_col = 1;
+
+        // With 3 columns of width 10 separated by GAP=2, total width is 34.
+        // Set area.width so avail == 34 exactly: before the fix, backfill set
+        // left_col = 0 and then the draw loop dropped column 2 (`cursor_col`).
+        let gutter = gutter_width(&app);
+        let area = Rect::new(0, 0, gutter + 34, 5);
+        let lay = layout(&mut app, area);
+        assert!(
+            lay.drawn.iter().any(|(ci, _, _)| *ci == app.cursor_col),
+            "cursor_col {} dropped off-screen: drawn={:?}",
+            app.cursor_col,
+            lay.drawn
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_highlight_skips_null_cells_and_alignment_padding() {
+        let dir = std::env::temp_dir().join("peruse-grid-highlight");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("s.csv");
+        std::fs::write(&csv, "num,txt\n42,\n").unwrap();
+        let (worker, opened) = peruse_core::Worker::spawn(
+            csv.to_str().unwrap(),
+            peruse_core::OpenOptions::default(),
+        )
+        .unwrap();
+        let mut app = App::new(
+            worker,
+            opened,
+            peruse_core::theme::builtin("peruse-dark").unwrap(),
+            false,
+        );
+        app.schema = peruse_core::Schema {
+            columns: vec![
+                Column::new("num", "BIGINT", true),
+                Column::new("txt", "VARCHAR", true),
+            ],
+        };
+        app.widths = vec![10, 10];
+        app.hidden = vec![false, false];
+        app.total = peruse_core::model::RowCount::Exact(1);
+        app.page = peruse_core::RowPage::new(0, 2, vec![Some("42".into()), None]);
+        let p = Paint::new(crate::colors::Depth::True);
+        let match_bg = crate::colors::conv(app.theme.match_bg, crate::colors::Depth::True);
+        let area = Rect::new(0, 0, 40, 4);
+
+        // 1. Searching for "null" must NOT highlight the SQL NULL placeholder.
+        app.needle = "null".into();
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &mut app, &p);
+        for x in 0..area.width {
+            assert_ne!(
+                buf[(x, 1)].bg, match_bg,
+                "SQL NULL cell was highlighted at x={x}"
+            );
+        }
+
+        // 2. Searching for " " must NOT highlight alignment padding spaces.
+        app.needle = " ".into();
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &mut app, &p);
+        for x in 0..area.width {
+            assert_ne!(
+                buf[(x, 1)].bg, match_bg,
+                "alignment padding space was highlighted at x={x}"
+            );
+        }
+
+        // 3. Searching for "42" highlights the right-aligned digits in place.
+        app.needle = "42".into();
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &mut app, &p);
+        let highlighted: String = (0..area.width)
+            .filter(|&x| buf[(x, 1)].bg == match_bg)
+            .map(|x| buf[(x, 1)].symbol().to_string())
+            .collect();
+        assert_eq!(highlighted, "42");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

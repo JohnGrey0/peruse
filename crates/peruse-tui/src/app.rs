@@ -1505,9 +1505,12 @@ impl App {
     /// Peruse calls this function after each frame, because the true height of
     /// the viewport is known only then.
     pub fn ensure_rows(&mut self) {
+        if !self.schema_ready {
+            return;
+        }
         self.ensure_stats();
         self.ensure_band();
-        if self.schema.is_empty() || self.rows_error || !self.schema_ready {
+        if self.schema.is_empty() || self.rows_error {
             return;
         }
         let visible = self.viewport_rows.max(1) as u64;
@@ -3722,13 +3725,14 @@ impl App {
             return;
         };
         // A column of the row is a column of the view. The builder can hold
-        // it as a condition that the user can edit later.
+        // it as a condition that the user can edit later. Close the record
+        // view first so `close_record` only moves `cursor_col` when column `c`
+        // is visible, never leaving the grid cursor on a hidden column.
         if line.path.len() == 1
             && let Some(c) = self.record_column()
         {
-            self.cursor_col = c;
             self.close_record();
-            self.filter_this_value(keep);
+            self.filter_column_value(c, keep);
             return;
         }
         // A value inside a structure has no column. DuckDB reads it by its
@@ -4595,7 +4599,15 @@ impl App {
     fn build_op_key(&mut self, key: &KeyEvent) {
         let ops = self.build_ops();
         match key.code {
-            KeyCode::Esc => self.build = Build::Column,
+            KeyCode::Esc => {
+                self.input.clear();
+                self.build = Build::Column;
+                let cols = self.build_columns();
+                self.pick_sel = cols
+                    .iter()
+                    .position(|c| *c == self.draft.col)
+                    .unwrap_or(0);
+            }
             KeyCode::Up | KeyCode::Char('k') => self.pick_sel = self.pick_sel.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.pick_sel = (self.pick_sel + 1).min(ops.len().saturating_sub(1));
@@ -4703,7 +4715,12 @@ impl App {
     /// With `keep`, the filter holds the rows that have this value. Without
     /// it, the filter removes them.
     fn filter_this_value(&mut self, keep: bool) {
-        let Some(col) = self.schema.columns.get(self.cursor_col).cloned() else {
+        self.filter_column_value(self.cursor_col, keep);
+    }
+
+    /// Adds a condition on the value in column `col_idx` of the current row.
+    fn filter_column_value(&mut self, col_idx: usize, keep: bool) {
+        let Some(col) = self.schema.columns.get(col_idx).cloned() else {
             self.error("no column here");
             return;
         };
@@ -4713,7 +4730,7 @@ impl App {
         };
         // A page of a wide file can lack the column while the next page is on
         // its way. A missing cell is not a NULL, so the filter must wait.
-        if !self.page.holds_col(self.cursor_col) {
+        if !self.page.holds_col(col_idx) {
             self.error("no cell here yet");
             return;
         }
@@ -4725,11 +4742,11 @@ impl App {
         }
         // A page cuts a long value. A test for equality against the cut text
         // would find no row, so refuse instead of giving a wrong answer.
-        if self.page.is_truncated(r, self.cursor_col) {
+        if self.page.is_truncated(r, col_idx) {
             self.error("value is cut short here — use f to filter on part of it");
             return;
         }
-        let value = self.page.cell(r, self.cursor_col);
+        let value = self.page.cell(r, col_idx);
         let op = match (value.is_some(), keep) {
             (false, true) => Op::IsNull,
             (false, false) => Op::IsNotNull,
@@ -5881,5 +5898,95 @@ mod tests {
         // A name of some thousand characters does not fit in 16 bits, so the
         // limit must apply before the cast.
         assert_eq!(fitted_width(100_000, 0), MAX_COL_WIDTH);
+    }
+
+    #[test]
+    fn ensure_rows_does_not_request_stats_or_band_before_schema_is_ready() {
+        let (mut app, dir) = test_app("schema-not-ready", "id,name\n1,alice\n");
+        app.panel = Panel::Stats;
+        app.config.band = Some("detailed".into());
+        app.stats_pending = None;
+        app.band_asked.clear();
+        app.band_cache.clear();
+        app.stats_cache.clear();
+        app.hit.cols = vec![(0, 6, 10), (1, 18, 10)];
+        app.schema_ready = false;
+
+        app.ensure_rows();
+        assert!(
+            app.stats_pending.is_none(),
+            "stats must not be requested while schema_ready is false"
+        );
+        assert!(
+            app.band_asked.is_empty(),
+            "band must not be requested while schema_ready is false"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_op_escape_clears_input_and_restores_column_selection() {
+        let (mut app, dir) = test_app("build-op-esc", "alpha,beta,gamma\n1,2,3\n");
+        app.cursor_col = 2; // gamma
+        app.open_builder();
+        assert_eq!(app.build, Build::Column);
+        assert_eq!(app.pick_sel, 2);
+
+        // Select column -> Op -> move down ops -> Enter Value -> type text -> Esc -> Esc.
+        app.on_key(&KeyEvent::new(KeyCode::Enter, NONE));
+        assert_eq!(app.build, Build::Op);
+        app.on_key(&KeyEvent::new(KeyCode::Down, NONE));
+        app.on_key(&KeyEvent::new(KeyCode::Enter, NONE));
+        assert_eq!(app.build, Build::Value);
+        app.input.set("some-value");
+        app.on_key(&KeyEvent::new(KeyCode::Esc, NONE));
+        assert_eq!(app.build, Build::Op);
+        app.on_key(&KeyEvent::new(KeyCode::Esc, NONE));
+
+        assert_eq!(app.build, Build::Column);
+        assert!(app.input.is_empty(), "input must be cleared on Esc from Op");
+        assert_eq!(
+            app.pick_sel, 2,
+            "pick_sel must point back to the drafted column"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_view_quick_filter_on_hidden_column_keeps_cursor_on_visible_column() {
+        let (mut app, dir) = test_app("record-hidden-filter", "a,b,c\n1,2,3\n");
+        // Hide column 1 (`b`); cursor moves to column 2 (`c`).
+        app.cursor_col = 1;
+        app.run(Cmd::HideColumn);
+        assert!(app.hidden[1]);
+        assert!(!app.hidden[app.cursor_col]);
+        let visible_before = app.cursor_col;
+
+        // Populate the page so `open_record` and `filter_column_value` have the row.
+        app.total = peruse_core::RowCount::Exact(1);
+        app.page = peruse_core::RowPage::new(
+            0,
+            3,
+            vec![Some("1".into()), Some("2".into()), Some("3".into())],
+        );
+        // Open record view and populate its JSON row.
+        app.open_record();
+        assert_eq!(app.mode, Mode::Record);
+        app.record_tree = std::mem::take(&mut app.record_tree)
+            .with_row(r#"{"a":1,"b":2,"c":3}"#);
+        // Select hidden column `b` (index 1 in record lines).
+        app.record_sel = 1;
+        assert_eq!(app.record_column(), Some(1));
+
+        // Press `=` to filter on hidden column `b`.
+        app.on_key(&KeyEvent::new(KeyCode::Char('='), NONE));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            !app.hidden[app.cursor_col],
+            "cursor_col must never point at a hidden column"
+        );
+        assert_eq!(app.cursor_col, visible_before);
+        assert_eq!(app.fset.conditions.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

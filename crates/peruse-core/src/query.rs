@@ -580,9 +580,16 @@ impl View {
     /// calculate them, but then the statement would read the column two times
     /// and join it to itself. With the edges as numbers, one pass is enough.
     pub fn histogram_sql(&self, column: &str, lo: f64, hi: f64, bins: u32) -> String {
-        debug_assert!(lo.is_finite() && hi.is_finite() && hi > lo && bins > 0);
+        let width = (hi - lo) / f64::from(bins);
+        debug_assert!(
+            lo.is_finite()
+                && hi.is_finite()
+                && hi > lo
+                && bins > 0
+                && width.is_finite()
+                && width > 0.0
+        );
         let c = quote_ident(column);
-        let width = (hi - lo) / bins as f64;
         let wh = self.where_clause();
         let conj = if wh.is_empty() { " WHERE" } else { " AND" };
         // The group and the order are by position, and not by the alias `b`.
@@ -660,14 +667,38 @@ impl View {
         if any.is_empty() {
             return String::new();
         }
+        let off = unique_alias(schema, "__peruse_search_off");
+        let off_id = quote_ident(&off);
         let dir = if descending { " DESC" } else { "" };
         format!(
-            "SELECT {from_row} + off AS off FROM (\
-               SELECT row_number() OVER () - 1 AS off, * FROM ({} LIMIT {scan_rows} OFFSET {from_row})\
-             ) WHERE {} ORDER BY off{dir} LIMIT {limit}",
+            "SELECT {from_row} + {off_id} AS {off_id} FROM (\
+               SELECT row_number() OVER () - 1 AS {off_id}, * FROM ({} LIMIT {scan_rows} OFFSET {from_row})\
+             ) WHERE {} ORDER BY {off_id}{dir} LIMIT {limit}",
             self.select("*"),
             any.join(" OR ")
         )
+    }
+}
+
+/// Gives an alias that does not match any column of `schema`, without regard
+/// to the case of the letters.
+fn unique_alias(schema: &Schema, base: &str) -> String {
+    let clashes = |name: &str| {
+        schema
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    if !clashes(base) {
+        return base.to_string();
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !clashes(&candidate) {
+            return candidate;
+        }
+        n += 1;
     }
 }
 
@@ -1137,13 +1168,38 @@ mod tests {
     fn search_bounds_its_scan_and_rebases_offsets() {
         let sql = View::default().search_sql(&schema(), "x", 5000, 250, 10, false);
         assert!(sql.contains("LIMIT 250 OFFSET 5000"), "scan not bounded: {sql}");
-        assert!(sql.contains("5000 + off"), "offsets not rebased: {sql}");
+        assert!(
+            sql.contains("5000 + \"__peruse_search_off\""),
+            "offsets not rebased: {sql}"
+        );
     }
 
     #[test]
     fn backward_search_orders_offsets_descending() {
         let sql = View::default().search_sql(&schema(), "x", 0, 500, 10, true);
-        assert!(sql.contains("ORDER BY off DESC LIMIT 10"), "got {sql}");
+        assert!(
+            sql.contains("ORDER BY \"__peruse_search_off\" DESC LIMIT 10"),
+            "got {sql}"
+        );
+    }
+
+    #[test]
+    fn search_avoids_colliding_with_offset_column_names() {
+        let s = Schema {
+            columns: vec![
+                Column::new("off", "VARCHAR", true),
+                Column::new("__PERUSE_SEARCH_OFF", "VARCHAR", true),
+            ],
+        };
+        let sql = View::default().search_sql(&s, "x", 0, 100, 10, false);
+        assert!(
+            sql.contains("AS \"__peruse_search_off_1\""),
+            "expected collision-free alias: {sql}"
+        );
+        assert!(
+            sql.contains("ORDER BY \"__peruse_search_off_1\" LIMIT 10"),
+            "expected collision-free order by: {sql}"
+        );
     }
 
     #[test]

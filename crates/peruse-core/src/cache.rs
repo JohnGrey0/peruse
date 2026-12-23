@@ -67,6 +67,31 @@ const DATA: &str = "data";
 const TMP: &str = "tmp";
 const LEASE: &str = "lease-";
 
+/// Gives `true` when `path` is a real directory and not a symbolic link or a
+/// junction.
+pub(crate) fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// Gives `true` when `path` does not exist yet, or is a real directory and not
+/// a symbolic link or a junction.
+fn not_a_link_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Gives a message when a cache path is a symbolic link or not a directory.
+fn link_dir_error(path: &Path, origin: &str) -> CopyError {
+    CopyError::Failed(format!(
+        "cannot write the local copy to {}: the cache directory is a link or not a directory. \
+         Peruse reads {origin} in place.",
+        path.display()
+    ))
+}
+
 /// The marker file that says Peruse made an entry of the cache.
 ///
 /// The functions that remove an entry delete a directory tree, so they must
@@ -353,6 +378,12 @@ impl CopyJob {
     ) -> Result<LocalCopy, CopyError> {
         let started = Instant::now();
         let total = self.total_bytes();
+        if !is_real_dir(&self.root) {
+            return Err(link_dir_error(&self.root, &self.copy.origin));
+        }
+        if !is_real_dir(&self.entry) {
+            return Err(link_dir_error(&self.entry, &self.copy.origin));
+        }
         evict(&self.root, &self.key, total, self.max_bytes, probe);
         if let Some(free) = probe.free_bytes(&self.entry)
             && free < total.saturating_add(RESERVE)
@@ -368,7 +399,19 @@ impl CopyJob {
 
         let tmp = self.entry.join(TMP);
         let data = self.entry.join(DATA);
+        if !not_a_link_dir(&tmp) {
+            return Err(link_dir_error(&tmp, &self.copy.origin));
+        }
+        if !is_real_dir(&data) {
+            return Err(link_dir_error(&data, &self.copy.origin));
+        }
         fs::create_dir_all(&tmp).map_err(|e| local_error(&tmp, e))?;
+        if !is_real_dir(&tmp) {
+            return Err(link_dir_error(&tmp, &self.copy.origin));
+        }
+        if !is_real_dir(&data) {
+            return Err(link_dir_error(&data, &self.copy.origin));
+        }
         remove_old_parts(&tmp);
         let mut state = Progress {
             done: 0,
@@ -529,18 +572,34 @@ const OLD_PART: Duration = Duration::from_secs(10 * 60);
 
 /// Removes the parts of copies that a Peruse left behind.
 fn remove_old_parts(tmp: &Path) {
+    if !is_real_dir(tmp) {
+        return;
+    }
     let Ok(list) = fs::read_dir(tmp) else {
         return;
     };
     for e in list.flatten() {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
+        let path = e.path();
+        if !e
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".part"))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let old = meta
+            .modified()
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > OLD_PART);
         if old {
-            let _ = fs::remove_file(e.path());
+            let _ = fs::remove_file(&path);
         }
     }
 }
@@ -826,9 +885,23 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
     let key = key_of(&t.identity);
     let entry = root.join(&key);
     let data = entry.join(DATA);
+    if !not_a_link_dir(&root) || !not_a_link_dir(&entry) || !not_a_link_dir(&data) {
+        return Plan::InPlace(Some(format!(
+            "cannot write the local copy to {}: the cache directory is a link or not a directory. \
+             Peruse reads {input} in place.",
+            data.display()
+        )));
+    }
     if let Err(e) = fs::create_dir_all(&data) {
         return Plan::InPlace(Some(format!(
             "cannot write the local copy to {}: {e}. Peruse reads {input} in place.",
+            data.display()
+        )));
+    }
+    if !is_real_dir(&root) || !is_real_dir(&entry) || !is_real_dir(&data) {
+        return Plan::InPlace(Some(format!(
+            "cannot write the local copy to {}: the cache directory is a link or not a directory. \
+             Peruse reads {input} in place.",
             data.display()
         )));
     }
@@ -837,7 +910,15 @@ pub fn plan(input: &str, settings: &Settings, probe: &dyn Probe) -> Plan {
     // is a copy of Peruse and not another directory. An entry from an earlier
     // version of Peruse gets the marker here, the first time this version uses
     // it. Refer to [`MARKER`] and [`remove_entry`].
-    let _ = fs::write(entry.join(MARKER), b"peruse local copy cache entry\n");
+    let marker = entry.join(MARKER);
+    if fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Plan::InPlace(Some(format!(
+            "cannot write the local copy to {}: the cache marker is a link. \
+             Peruse reads {input} in place.",
+            marker.display()
+        )));
+    }
+    let _ = fs::write(&marker, b"peruse local copy cache entry\n");
     let local_input = if t.is_glob {
         let d = source::tidy_path(&data);
         // A directory name with a wildcard character would change the glob.
@@ -922,14 +1003,14 @@ struct EntryInfo {
 }
 
 fn entries(root: &Path) -> Vec<EntryInfo> {
+    if !is_real_dir(root) {
+        return Vec::new();
+    }
     let Ok(list) = fs::read_dir(root) else {
         return Vec::new();
     };
     list.flatten()
-        .filter(|e| {
-            fs::symlink_metadata(e.path())
-                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        })
+        .filter(|e| is_real_dir(&e.path()))
         .map(|e| {
             let dir = e.path();
             let manifest = read_manifest(&dir);
@@ -1029,12 +1110,8 @@ fn remove_entry(root: &Path, dir: &Path) -> bool {
 /// and not a symbolic link or a junction, and hold the marker file as a true
 /// file. Refer to [`MARKER`] and [`remove_entry`].
 fn is_peruse_entry(root: &Path, dir: &Path) -> bool {
-    if dir.parent() != Some(root) {
+    if !is_real_dir(root) || dir.parent() != Some(root) || !is_real_dir(dir) {
         return false;
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-        _ => return false,
     }
     matches!(fs::symlink_metadata(dir.join(MARKER)), Ok(m) if m.is_file() && !m.file_type().is_symlink())
 }
@@ -1045,7 +1122,10 @@ fn is_peruse_entry(root: &Path, dir: &Path) -> bool {
 /// itself, so the target of the link stays. A directory on Windows that is a
 /// junction needs `remove_dir`, and a link to a file needs `remove_file`, so
 /// the function tries both. It gives `false` when it cannot remove something.
-fn remove_tree_no_follow(dir: &Path) -> bool {
+pub(crate) fn remove_tree_no_follow(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
     let Ok(list) = fs::read_dir(dir) else {
         return false;
     };
@@ -1909,5 +1989,101 @@ mod tests {
         for p in [Policy::Auto, Policy::Always, Policy::Never] {
             assert_eq!(Policy::parse(p.name()), Some(p));
         }
+    }
+
+    #[test]
+    fn cache_operations_refuse_symlink_or_junction_dirs_and_non_part_files() {
+        let (base, share, _) = setup("layer-e-hardening");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.part");
+        let keep_non_part = outside.join("keep.txt");
+        fs::write(&secret, "do not delete").unwrap();
+        fs::write(&keep_non_part, "not a part").unwrap();
+        let then = SystemTime::now() - OLD_PART - Duration::from_secs(60);
+        for p in [&secret, &keep_non_part] {
+            File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+        }
+
+        let make_dir_link = |link: &Path, target: &Path| {
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "could not make a junction for the test");
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }
+        };
+
+        // 1. `remove_old_parts` ignores a linked `tmp` directory and leaves
+        //    non-`.part` files untouched even in a real `tmp` directory.
+        let linked_tmp = base.join("linked-tmp");
+        make_dir_link(&linked_tmp, &outside);
+        remove_old_parts(&linked_tmp);
+        assert!(secret.is_file(), "remove_old_parts followed a linked tmp dir");
+
+        let real_tmp = base.join("real-tmp");
+        fs::create_dir_all(&real_tmp).unwrap();
+        let non_part = real_tmp.join("notes.txt");
+        fs::write(&non_part, "keep").unwrap();
+        File::options()
+            .write(true)
+            .open(&non_part)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        remove_old_parts(&real_tmp);
+        assert!(non_part.is_file(), "remove_old_parts deleted a non-.part file");
+
+        // 2. `entries`, `is_peruse_entry`, and `plan` reject a linked root.
+        let linked_root = base.join("linked-root");
+        let real_entry = outside.join("entry");
+        fs::create_dir_all(&real_entry).unwrap();
+        fs::write(real_entry.join(MARKER), "marker").unwrap();
+        make_dir_link(&linked_root, &outside);
+        assert!(entries(&linked_root).is_empty(), "entries read through a linked root");
+        assert!(
+            !is_peruse_entry(&linked_root, &linked_root.join("entry")),
+            "is_peruse_entry accepted a linked root"
+        );
+
+        let f = share.join("data.csv");
+        fs::write(&f, "id\n1\n").unwrap();
+        let probe = Fake::new(&share);
+        let p = plan(f.to_str().unwrap(), &settings(&linked_root), &probe);
+        assert!(
+            matches!(p, Plan::InPlace(Some(_))),
+            "plan must fall back to InPlace when cache root is a link: {p:?}"
+        );
+
+        // 3. `CopyJob::run` refuses if `tmp` or `data` was replaced by a link
+        //    between `plan` and `run`.
+        let cache2 = base.join("cache2");
+        let job = expect_copy(plan(f.to_str().unwrap(), &settings(&cache2), &probe));
+        let linked_job_tmp = job.entry.join(TMP);
+        make_dir_link(&linked_job_tmp, &outside);
+        let err = job.run(&mut |_| {}, &AtomicBool::new(false), &probe);
+        assert!(
+            matches!(err, Err(CopyError::Failed(_))),
+            "CopyJob::run must refuse a linked tmp dir: {err:?}"
+        );
+        assert!(secret.is_file(), "CopyJob::run modified files through linked tmp");
+
+        let _ = fs::remove_dir(&linked_tmp).or_else(|_| fs::remove_file(&linked_tmp));
+        let _ = fs::remove_dir(&linked_root).or_else(|_| fs::remove_file(&linked_root));
+        let _ = fs::remove_dir(&linked_job_tmp).or_else(|_| fs::remove_file(&linked_job_tmp));
+        let _ = fs::remove_dir_all(&base);
     }
 }

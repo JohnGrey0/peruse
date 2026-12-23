@@ -213,7 +213,7 @@ fn show(
     use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 
     let depth = Depth::detect();
-    let mut terminal = ratatui::init();
+    let (mut terminal, _guard) = crate::TerminalGuard::init();
     let mut quit = false;
     let mut asked: Option<Instant> = None;
     let result = loop {
@@ -221,22 +221,32 @@ fn show(
         if let Err(e) = terminal.draw(|f| draw(f, view, theme, depth)) {
             // The copy goes on with no screen. Stop it, and say why.
             cancel.store(true, Ordering::Relaxed);
-            ratatui::restore();
             return Err(e.into());
         }
         // The rate and the time left change while no key arrives, so the
         // screen draws again ten times each second.
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(k) = event::read()?
-            && k.is_press()
-        {
-            let ctrl_c =
-                k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
-            if ctrl_c || k.code == KeyCode::Esc || k.code == KeyCode::Char('q') {
-                quit |= ctrl_c;
-                view.stopping = true;
+        match event::poll(Duration::from_millis(100)) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(k)) if k.is_press() => {
+                    let ctrl_c = k.code == KeyCode::Char('c')
+                        && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if ctrl_c || k.code == KeyCode::Esc || k.code == KeyCode::Char('q') {
+                        quit |= ctrl_c;
+                        view.stopping = true;
+                        cancel.store(true, Ordering::Relaxed);
+                        asked.get_or_insert_with(Instant::now);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    break None;
+                }
+            },
+            Ok(false) => {}
+            Err(_) => {
                 cancel.store(true, Ordering::Relaxed);
-                asked.get_or_insert_with(Instant::now);
+                break None;
             }
         }
         let mut end = None;
@@ -253,7 +263,6 @@ fn show(
             break None;
         }
     };
-    ratatui::restore();
     Ok((result, quit))
 }
 

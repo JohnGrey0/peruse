@@ -118,6 +118,15 @@ const MAGIC_HEAD_LEN: usize = 4096;
 /// The byte order mark of UTF-8.
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
+/// Gives `true` when `path` is a regular file.
+///
+/// A directory, a named pipe or a device is not a regular file. Opening a
+/// named pipe blocks until another process opens the other end, so Peruse
+/// checks metadata before calling `File::open`.
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
 /// Gives `true` when a JSON file starts with a byte order mark and then a list.
 ///
 /// The JSON reader of DuckDB does not see the list behind such a mark. It reads
@@ -129,6 +138,9 @@ const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// for each file that it writes as UTF-8.
 pub fn json_list_behind_bom(path: &Path) -> bool {
     use std::io::Read;
+    if !is_regular_file(path) {
+        return false;
+    }
     let Ok(f) = std::fs::File::open(path) else {
         return false;
     };
@@ -149,6 +161,9 @@ pub fn json_list_behind_bom(path: &Path) -> bool {
 /// are sufficient to tell such a file from a text file with rows.
 fn sniff_magic(path: &Path) -> Option<Format> {
     use std::io::Read;
+    if !is_regular_file(path) {
+        return None;
+    }
     let f = std::fs::File::open(path).ok()?;
     // Read what the file holds, up to the limit. A file of eight bytes is
     // short, but it is still a file, and `read_exact` would give an error for
@@ -204,6 +219,9 @@ const DB_HEAD_LEN: usize = if DUCKDB_MARK_AT + DUCKDB_MARK.len() > SQLITE_MARK.l
 /// `SQLite format 3` and one zero byte.
 fn sniff_database(path: &Path) -> Option<Format> {
     use std::io::Read;
+    if !is_regular_file(path) {
+        return None;
+    }
     let f = std::fs::File::open(path).ok()?;
     // One read can give fewer bytes than the caller asked for. The function
     // `read_to_end` over a reader with a limit therefore reads until the head is
@@ -326,6 +344,9 @@ pub const JSON_SAMPLE_RECORDS: u64 = 20_480;
 /// and not a level. The function therefore follows the quotation marks.
 pub fn json_depth_over(path: &Path, limit: usize, records: Option<u64>) -> bool {
     use std::io::Read;
+    if !is_regular_file(path) {
+        return false;
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
@@ -815,5 +836,33 @@ mod tests {
         assert_eq!(human_count(12438201), "12,438,201");
         assert_eq!(human_count(0), "0");
         assert_eq!(human_count(999), "999");
+    }
+
+    #[test]
+    fn non_regular_paths_are_skipped_without_opening() {
+        let dir = std::env::temp_dir().join("peruse-source-non-regular");
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(!is_regular_file(&dir));
+        assert_eq!(sniff_database(&dir), None);
+        assert_eq!(sniff_magic(&dir), None);
+        assert!(!json_list_behind_bom(&dir));
+        assert!(!json_depth_over(&dir, 128, None));
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.json");
+            let _ = std::fs::remove_file(&fifo);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!is_regular_file(&fifo));
+            assert_eq!(sniff_database(&fifo), None);
+            assert_eq!(sniff_magic(&fifo), None);
+            assert!(!json_list_behind_bom(&fifo));
+            assert!(!json_depth_over(&fifo, 128, None));
+            let _ = std::fs::remove_file(&fifo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
