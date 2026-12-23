@@ -4,6 +4,47 @@ The versions follow [Semantic Versioning](https://semver.org). Peruse is
 below version 1.0, so a minor version can still change the keys or the
 settings. Each such change is in this file.
 
+## 0.3.2
+
+### Read-only guard and cache safety
+
+- **Quoted calls in the SQL guard.** The guard now decodes double-quoted
+  identifiers, so quoted calls to forbidden functions such as `"query"(...)`,
+  `"enable_logging"(...)`, `"write_log"(...)` and `"checkpoint"(...)` are
+  rejected. A column with one of those names still works.
+- **No symlink or junction traversal in cache cleanup.** Local cache cleanup
+  and size scans now check both the cache root directory and child entries
+  without following links or junctions.
+
+### Windows paths and globs
+
+- **Verbatim Windows paths and globs.** Local and UNC verbatim paths
+  (`\\?\...` and `//?/...`) now open cleanly in the engine, the file chooser
+  and glob expansion.
+- **Literal filenames with brackets.** Peruse checks whether a path is a real
+  file before glob expansion, so files such as `report[1].csv` open directly.
+
+### Fixes
+
+- **Redo (`U`)** no longer pushes a duplicate history entry.
+- **Filters with comments.** A trailing `--` comment in a filter expression
+  no longer comments out the closing parenthesis.
+- **Cell Inspector.** Large cell values stop at the character cap with a
+  truncation notice, scroll offsets saturate safely, Record View titles render
+  with neutral styling, and wrapped lines are cached per cell and width.
+- **Command Palette and overlays.** The palette clamps its cursor inside the
+  box, narrow Theme Picker widths hide swatches safely, clicking outside the
+  Filter Builder or Record View closes cleanly, `Ctrl+C` works consistently in
+  the chooser and overlays, and mouse wheel events redraw Filter Builder lists.
+- **SQL and counts.** `v` value counts work on a column named `count`, the SQL
+  prompt checks a trailing `WHERE` by its last token, and backward search (`N`)
+  checks chunks in descending order to find the match nearest the cursor.
+- **Settings, CLI and config.** Clearing the Theme setting resets the theme
+  live, resetting settings applies engine defaults and keeps save errors,
+  overlay inputs scroll horizontally, large chooser directories cache filtered
+  rows, `--ddl dynamodb` writes strict JSON, `config.toml` escapes control
+  characters, and `STRUCT` field names decode escaped double quotes.
+
 ## 0.3.0
 
 ### Peruse only reads
