@@ -162,6 +162,7 @@ const FORBIDDEN_ANYWHERE: &[&str] = &[
     "GRANT",
     "REVOKE",
     "USE",
+    "UESCAPE",
 ];
 
 /// Removes the parts of a statement that can hold any text.
@@ -217,41 +218,61 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
             out.push(' ');
             continue;
         }
-        // A value between single quotation marks. Two single quotation
-        // marks in the value are one quotation mark.
+        // An unquoted identifier, a Unicode-escaped identifier/string (`U&"..."`
+        // or `U&'...'`), or an escape string (`E'...'` / `e'...'`) at an
+        // identifier start.
         //
-        // A value that a letter `E` or `e` comes in front of, with no
-        // identifier character before that letter, is an escape string. In
-        // such a string a backslash escapes the character after it, so `E'\''`
-        // is one value that holds one quotation mark, and the `\'` does not
-        // end the value. DuckDB reads the backslash this way, and a guard that
-        // did not would see a different number of values, and a `;` could then
-        // hide from the guard but not from DuckDB.
-        if c == '\'' {
-            let e_string = i >= 1
-                && (b[i - 1] == 'e' || b[i - 1] == 'E')
-                && (i < 2 || !is_ident_char(b[i - 2]));
-            i += 1;
-            loop {
-                if i >= b.len() {
-                    return Err(GuardError::UnterminatedLiteral);
-                }
-                // A backslash in an escape string hides the next character,
-                // including a quotation mark or a second backslash.
-                if e_string && b[i] == '\\' {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == '\'' {
-                    if i + 1 < b.len() && b[i + 1] == '\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
+        // Checking `U&"` / `U&'` and `E'` before consuming a single-letter
+        // identifier and consuming the whole unquoted identifier as one token
+        // matches DuckDB's flex `scan.l` token boundaries:
+        // - `$` inside an identifier (`a$$x$`, non-ASCII + `$$`) never triggers
+        //   dollar quoting.
+        // - A non-ASCII prefix before `e'...'` is one identifier followed by a
+        //   plain string, never an escape string.
+        // - `U&"` / `U&'` fails closed so Unicode escapes cannot disguise a
+        //   forbidden function name.
+        if is_ident_start(c) {
+            if (c == 'u' || c == 'U')
+                && i + 2 < b.len()
+                && b[i + 1] == '&'
+                && (b[i + 2] == '"' || b[i + 2] == '\'')
+            {
+                return Err(GuardError::Forbidden("U&".into()));
+            }
+            if (c == 'e' || c == 'E') && i + 1 < b.len() && b[i + 1] == '\'' {
+                i = scan_single_quoted(&b, i + 1, true)?;
+                out.push_str(" '' ");
+                current_has_content = true;
+                continue;
+            }
+            while i < b.len() && is_ident_cont(b[i]) {
+                out.push(b[i]);
                 i += 1;
             }
+            current_has_content = true;
+            continue;
+        }
+        // A numeric literal (hex, binary, integer, decimal, or scientific
+        // notation). Consuming it as one token keeps `1e5$$...$$`,
+        // `.5e5$$...$$`, `0x1$$...$$`, and `0b1$$...$$` aligned with DuckDB's
+        // lexer so a following `$` starts a dollar quotation instead of being
+        // swallowed as part of an identifier.
+        if c.is_ascii_digit() || (c == '.' && i + 1 < b.len() && b[i + 1].is_ascii_digit()) {
+            let end = scan_number(&b, i);
+            for &ch in &b[i..end] {
+                out.push(ch);
+            }
+            if end < b.len() && is_ident_start(b[end]) {
+                out.push(' ');
+            }
+            i = end;
+            current_has_content = true;
+            continue;
+        }
+        // A plain value between single quotation marks. Two single quotation
+        // marks in the value are one quotation mark.
+        if c == '\'' {
+            i = scan_single_quoted(&b, i, false)?;
             out.push_str(" '' ");
             current_has_content = true;
             continue;
@@ -299,16 +320,14 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
             continue;
         }
         // A value between two dollar quotations, with a tag or with no tag:
-        // `$$ ... $$` or `$tag$ ... $tag$`. The tag follows the rules of an
-        // identifier.
+        // `$$ ... $$` or `$tag$ ... $tag$`. The tag follows DuckDB's flex
+        // `{dolq_start}` and `{dolq_cont}` rules.
         //
-        // A `$` is the start of such a value only when no identifier character
-        // comes in front of it. A `$` after an identifier character, such as
-        // the `$` of `a$b` or of a parameter `$1`, is an ordinary character,
-        // and the guard reads it as text. DuckDB reads it the same way, so a
-        // `$1` cannot start a value that hides a `;` from the guard.
+        // Any `$` inside an unquoted identifier was already consumed in the
+        // identifier branch above, so reaching `$` here matches DuckDB's
+        // `{dolqdelim}` start while a parameter such as `$1` still fails
+        // `dollar_tag` and stays an ordinary character.
         if c == '$'
-            && (i == 0 || !is_ident_char(b[i - 1]))
             && let Some(body_start) = dollar_tag(&b, i)
         {
             // The closing tag is the same `$tag$`.
@@ -351,9 +370,156 @@ fn scrub(sql: &str) -> Result<(String, bool), GuardError> {
     Ok((out, statements > 1))
 }
 
-/// Gives `true` for a character that a name of a function or a keyword holds.
-fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// Matches DuckDB's flex `{ident_start}` (`[A-Za-z\200-\377_]`).
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+/// Matches DuckDB's flex `{ident_cont}` (`[A-Za-z\200-\377_0-9\$]`).
+fn is_ident_cont(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+}
+
+/// Matches DuckDB's flex `{dolq_start}` (`[A-Za-z\200-\377_]`).
+fn is_dolq_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+/// Matches DuckDB's flex `{dolq_cont}` (`[A-Za-z\200-\377_0-9]`).
+fn is_dolq_cont(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
+
+/// Scans a single-quoted string starting at `quote_pos`, where `b[quote_pos]`
+/// is `'`.
+///
+/// When `e_string` is `true`, backslashes escape the next character and SQL
+/// multi-line `{quotecontinue}` segments keep escape-string mode active,
+/// matching DuckDB's flex `xe` state.
+fn scan_single_quoted(b: &[char], quote_pos: usize, e_string: bool) -> Result<usize, GuardError> {
+    debug_assert_eq!(b[quote_pos], '\'');
+    let mut i = quote_pos + 1;
+    loop {
+        if i >= b.len() {
+            return Err(GuardError::UnterminatedLiteral);
+        }
+        // A backslash in an escape string hides the next character, including
+        // a quotation mark or a second backslash.
+        if e_string && b[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == '\'' {
+            if i + 1 < b.len() && b[i + 1] == '\'' {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            if e_string
+                && let Some(next_quote) = quote_continue_after(b, i)
+            {
+                i = next_quote + 1;
+                continue;
+            }
+            return Ok(i);
+        }
+        i += 1;
+    }
+}
+
+/// Matches DuckDB's flex `{quotecontinue}` after a closing `'`: any sequence of
+/// spaces, tabs, form feeds, newlines, and `--` line comments containing at
+/// least one `\n` or `\r`, followed immediately by `'`.
+///
+/// Returns the index of that next `'`, or `None` if no continuation follows.
+fn quote_continue_after(b: &[char], mut j: usize) -> Option<usize> {
+    let mut saw_newline = false;
+    while j < b.len() {
+        match b[j] {
+            ' ' | '\t' | '\x0c' => j += 1,
+            '\n' | '\r' => {
+                saw_newline = true;
+                j += 1;
+            }
+            '-' if j + 1 < b.len() && b[j + 1] == '-' => {
+                j += 2;
+                while j < b.len() && b[j] != '\n' && b[j] != '\r' {
+                    j += 1;
+                }
+            }
+            '\'' if saw_newline => return Some(j),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Scans one DuckDB numeric literal starting at `start` and returns the index
+/// immediately after it.
+fn scan_number(b: &[char], start: usize) -> usize {
+    let mut i = start;
+    if b[i] == '0' && i + 2 < b.len() {
+        let base = b[i + 1];
+        if (base == 'x' || base == 'X') && (b[i + 2].is_ascii_hexdigit() || b[i + 2] == '_') {
+            let mut j = i + 2;
+            let mut has_digit = false;
+            while j < b.len() && (b[j].is_ascii_hexdigit() || b[j] == '_') {
+                if b[j].is_ascii_hexdigit() {
+                    has_digit = true;
+                }
+                j += 1;
+            }
+            if has_digit {
+                return j;
+            }
+        }
+        if (base == 'b' || base == 'B') && matches!(b[i + 2], '0' | '1' | '_') {
+            let mut j = i + 2;
+            let mut has_digit = false;
+            while j < b.len() && matches!(b[j], '0' | '1' | '_') {
+                if b[j] == '0' || b[j] == '1' {
+                    has_digit = true;
+                }
+                j += 1;
+            }
+            if has_digit {
+                return j;
+            }
+        }
+    }
+    if b[i] == '.' {
+        i += 1;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == '_') {
+            i += 1;
+        }
+    } else {
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == '_') {
+            i += 1;
+        }
+        if i < b.len() && b[i] == '.' && !(i + 1 < b.len() && b[i + 1] == '.') {
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == '_') {
+                i += 1;
+            }
+        }
+    }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == '+' || b[j] == '-') {
+            j += 1;
+        }
+        let mut has_digit = false;
+        while j < b.len() && (b[j].is_ascii_digit() || b[j] == '_') {
+            if b[j].is_ascii_digit() {
+                has_digit = true;
+            }
+            j += 1;
+        }
+        if has_digit {
+            i = j;
+        }
+    }
+    i
 }
 
 /// Reads the tag of a dollar quotation that starts at `start`, where `b[start]`
@@ -361,8 +527,7 @@ fn is_ident_char(c: char) -> bool {
 ///
 /// The function gives the index of the first character of the body, after the
 /// opening `$tag$`, or `None` when the characters are not a dollar quotation. A
-/// tag follows the rules of an identifier: it starts with a letter or a low
-/// line, and it holds letters, digits and low lines.
+/// tag follows DuckDB's flex `{dolq_start}` and `{dolq_cont}` rules.
 fn dollar_tag(b: &[char], start: usize) -> Option<usize> {
     debug_assert_eq!(b[start], '$');
     let mut j = start + 1;
@@ -370,11 +535,12 @@ fn dollar_tag(b: &[char], start: usize) -> Option<usize> {
     if j < b.len() && b[j] == '$' {
         return Some(j + 1);
     }
-    // A tag starts with a letter or a low line, not a digit.
-    if j >= b.len() || !(b[j].is_alphabetic() || b[j] == '_') {
+    // A tag starts with `{dolq_start}`, not a digit.
+    if j >= b.len() || !is_dolq_start(b[j]) {
         return None;
     }
-    while j < b.len() && (b[j].is_alphanumeric() || b[j] == '_') {
+    j += 1;
+    while j < b.len() && is_dolq_cont(b[j]) {
         j += 1;
     }
     (j < b.len() && b[j] == '$').then_some(j + 1)
@@ -393,9 +559,9 @@ fn contains_forbidden_call(scrubbed: &str) -> Option<String> {
     while i < b.len() {
         // The start of a word: an identifier character with no identifier
         // character in front of it.
-        if is_ident_char(b[i]) && (i == 0 || !is_ident_char(b[i - 1])) {
+        if is_ident_cont(b[i]) && (i == 0 || !is_ident_cont(b[i - 1])) {
             let start = i;
-            while i < b.len() && is_ident_char(b[i]) {
+            while i < b.len() && is_ident_cont(b[i]) {
                 i += 1;
             }
             let word: String = b[start..i].iter().collect::<String>().to_ascii_lowercase();
@@ -419,7 +585,7 @@ fn contains_forbidden_call(scrubbed: &str) -> Option<String> {
 /// Gives the first word of the clean text, in capital letters.
 fn first_word(scrubbed: &str) -> Option<String> {
     scrubbed
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .split(|c: char| !is_ident_cont(c))
         .find(|w| !w.is_empty())
         .map(|w| w.to_ascii_uppercase())
 }
@@ -451,7 +617,7 @@ pub fn ensure_read_only(sql: &str) -> Result<(), GuardError> {
 /// The function does not check the first word, so a caller can use it on the
 /// body of a view or a macro, which does not start with a query keyword.
 fn scan_forbidden(scrubbed: &str) -> Result<(), GuardError> {
-    for word in scrubbed.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+    for word in scrubbed.split(|c: char| !is_ident_cont(c)) {
         if word.is_empty() {
             continue;
         }
@@ -468,6 +634,13 @@ fn scan_forbidden(scrubbed: &str) -> Result<(), GuardError> {
     Ok(())
 }
 
+/// Gives `true` when `scrubbed` holds `target` as a standalone word.
+fn contains_word(scrubbed: &str, target: &str) -> bool {
+    scrubbed
+        .split(|c: char| !is_ident_cont(c))
+        .any(|w| w.eq_ignore_ascii_case(target))
+}
+
 /// Checks the stored SQL of a view inside a `.duckdb` file, before Peruse reads
 /// the view.
 ///
@@ -481,8 +654,17 @@ fn scan_forbidden(scrubbed: &str) -> Result<(), GuardError> {
 /// writes. The clean-up blanks the name first, so an `AS` inside a name in
 /// quotation marks does not end the search too early.
 pub fn ensure_view_body_read_only(sql: &str) -> Result<(), GuardError> {
-    let (scrubbed, _) = scrub(sql)?;
+    let (scrubbed, multiple) = scrub(sql)?;
+    if scrubbed.trim().is_empty() {
+        return Err(GuardError::Empty);
+    }
+    if multiple {
+        return Err(GuardError::MultipleStatements);
+    }
     let body = body_after_as(&scrubbed).unwrap_or(&scrubbed);
+    if body.trim().is_empty() {
+        return Err(GuardError::Empty);
+    }
     scan_forbidden(body)
 }
 
@@ -492,8 +674,61 @@ pub fn ensure_view_body_read_only(sql: &str) -> Result<(), GuardError> {
 /// The catalogue gives the body of a macro with no `CREATE` in front of it, so
 /// the function checks the whole text. Refer to [`ensure_view_body_read_only`].
 pub fn ensure_macro_body_read_only(sql: &str) -> Result<(), GuardError> {
-    let (scrubbed, _) = scrub(sql)?;
+    let (scrubbed, multiple) = scrub(sql)?;
+    if scrubbed.trim().is_empty() {
+        return Err(GuardError::Empty);
+    }
+    if multiple {
+        return Err(GuardError::MultipleStatements);
+    }
     scan_forbidden(&scrubbed)
+}
+
+/// Checks the stored `CREATE TABLE ...` DDL of a table inside a `.duckdb`
+/// file, before Peruse reads any object of the database.
+///
+/// A table can hold a virtual or stored generated column (or a default or
+/// check expression) whose SQL calls a forbidden function. DuckDB evaluates
+/// virtual generated columns when Peruse reads the table, so the check runs
+/// before the first read. Refer to `docs/read-only-guard.md`, Layer B.
+pub fn ensure_table_ddl_read_only(sql: &str) -> Result<(), GuardError> {
+    let (scrubbed, multiple) = scrub(sql)?;
+    if scrubbed.trim().is_empty() {
+        return Err(GuardError::Empty);
+    }
+    if multiple {
+        return Err(GuardError::MultipleStatements);
+    }
+    if contains_word(&scrubbed, "UESCAPE") {
+        return Err(GuardError::Forbidden("UESCAPE".into()));
+    }
+    let Some(open) = scrubbed.find('(') else {
+        return Err(GuardError::Empty);
+    };
+    let body = &scrubbed[open + 1..];
+    if let Some(name) = contains_forbidden_call(body) {
+        return Err(GuardError::Forbidden(name));
+    }
+    Ok(())
+}
+
+/// Checks a stored column expression (such as `column_default` from
+/// `duckdb_columns()`) inside a `.duckdb` file.
+pub fn ensure_column_expr_read_only(expr: &str) -> Result<(), GuardError> {
+    let (scrubbed, multiple) = scrub(expr)?;
+    if scrubbed.trim().is_empty() {
+        return Err(GuardError::Empty);
+    }
+    if multiple {
+        return Err(GuardError::MultipleStatements);
+    }
+    if contains_word(&scrubbed, "UESCAPE") {
+        return Err(GuardError::Forbidden("UESCAPE".into()));
+    }
+    if let Some(name) = contains_forbidden_call(&scrubbed) {
+        return Err(GuardError::Forbidden(name));
+    }
+    Ok(())
 }
 
 /// Gives the part of a clean `CREATE ... AS <body>` text after the first `AS`
@@ -502,9 +737,9 @@ fn body_after_as(scrubbed: &str) -> Option<&str> {
     let b: Vec<char> = scrubbed.chars().collect();
     let mut i = 0;
     while i < b.len() {
-        if is_ident_char(b[i]) && (i == 0 || !is_ident_char(b[i - 1])) {
+        if is_ident_cont(b[i]) && (i == 0 || !is_ident_cont(b[i - 1])) {
             let start = i;
-            while i < b.len() && is_ident_char(b[i]) {
+            while i < b.len() && is_ident_cont(b[i]) {
                 i += 1;
             }
             let word: String = b[start..i].iter().collect();
@@ -1050,5 +1285,194 @@ mod tests {
         // second statement.
         assert!(ensure_safe_predicate("1=1; DROP TABLE src").is_err());
         assert!(ensure_safe_predicate("").is_err());
+    }
+
+    #[test]
+    fn unicode_escape_identifiers_strings_and_uescape_are_rejected() {
+        // Layer A fails closed on `U&"..."` and `U&'...'` (both cases) and on
+        // the `UESCAPE` keyword anywhere in the statement, before DuckDB's
+        // parser sees them.
+        for q in [
+            r#"SELECT * FROM U&"enable_logging"('x')"#,
+            r#"SELECT * FROM U&"\0065nable_logging"('x')"#,
+            r#"SELECT * FROM u&"\0065nable_logging"('x')"#,
+            r#"SELECT * FROM U&"query"('SELECT 1')"#,
+            r#"SELECT * FROM U&"\0071uery"('SELECT 1')"#,
+            "SELECT U&'hello' FROM src",
+            "SELECT u&'hello' FROM src",
+        ] {
+            assert_eq!(
+                ensure_read_only(q),
+                Err(GuardError::Forbidden("U&".into())),
+                "should reject U& syntax: {q}"
+            );
+        }
+        for q in [
+            r#"SELECT * FROM "enable_logging" UESCAPE '!' ()"#,
+            r#"SELECT * FROM "query" uescape '#' ('SELECT 1')"#,
+            "SELECT 'a' UESCAPE '!' FROM src",
+        ] {
+            assert_eq!(
+                ensure_read_only(q),
+                Err(GuardError::Forbidden("UESCAPE".into())),
+                "should reject UESCAPE: {q}"
+            );
+        }
+
+        // Ordinary text, quoted columns, and identifiers ending in `u` still
+        // pass.
+        assert!(ensure_read_only(r#"SELECT 'U&"\0065"' FROM src"#).is_ok());
+        assert!(ensure_read_only(r#"SELECT "U&", "uescape" FROM src"#).is_ok());
+        assert!(ensure_read_only(r#"SELECT fooU & "bar" FROM src"#).is_ok());
+        assert!(ensure_read_only("SELECT \u{20AC}u&\"bar\" FROM src").is_ok());
+    }
+
+    #[test]
+    fn dollar_identifiers_and_non_ascii_tags_match_duckdb_lexer() {
+        // Live check against bundled DuckDB 1.5.5 for the exact flex `scan.l`
+        // token boundaries:
+        // 1. `$` is an identifier continuation character (`a$$x$`).
+        // 2. Non-ASCII non-alphabetic bytes such as U+20AC are valid
+        //    dollar-quote tags (`$<U+20AC>$`) and valid identifier starts.
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let v1: i64 = conn
+            .query_row("SELECT 1 AS a$$x$", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v1, 1);
+        let v2: String = conn
+            .query_row("SELECT $\u{20AC}$a ; b$\u{20AC}$", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v2, "a ; b");
+
+        // `$` inside an identifier must never start a dollar quotation, so a
+        // `;` after `a$$x$` or `<U+20AC>$$` is seen as a statement break.
+        assert!(ensure_read_only("SELECT 1 AS a$$x$ FROM src").is_ok());
+        assert_eq!(
+            ensure_read_only("SELECT 1 AS a$$x$; DROP TABLE t; --$$"),
+            Err(GuardError::MultipleStatements)
+        );
+        assert_eq!(
+            ensure_read_only("SELECT 1 AS \u{20AC}$$; DROP TABLE t; --$$"),
+            Err(GuardError::MultipleStatements)
+        );
+
+        // Non-ASCII symbol tags like `$<U+20AC>$` MUST be recognized as dollar
+        // quotes so a single quote inside the tag cannot swallow a following
+        // `; DROP TABLE t`.
+        assert!(ensure_read_only("SELECT $\u{20AC}$a ; b$\u{20AC}$ FROM src").is_ok());
+        assert_eq!(
+            ensure_read_only("SELECT $\u{20AC}$'$\u{20AC}$; DROP TABLE t; --'"),
+            Err(GuardError::MultipleStatements)
+        );
+
+        // A non-ASCII prefix before `e'...'` makes one identifier followed by
+        // a plain string, NOT an escape string. In DuckDB, `\'` inside a plain
+        // string ends the string at `'`, exposing `; DROP TABLE t`.
+        assert_eq!(
+            ensure_read_only("SELECT 1 AS \u{20AC}e'\\'; DROP TABLE t; --'"),
+            Err(GuardError::MultipleStatements)
+        );
+
+        // Numeric literals followed immediately by `$$` keep DuckDB's token
+        // boundary (`1e5`, `0x1`, `.5e5` are numbers, then `$$` starts a
+        // dollar-quoted string).
+        for q in [
+            "SELECT 1e5$$'$$; DROP TABLE t; --'",
+            "SELECT .5e5$$'$$; DROP TABLE t; --'",
+            "SELECT 0x1$$'$$; DROP TABLE t; --'",
+            "SELECT 0b1$$'$$; DROP TABLE t; --'",
+        ] {
+            assert_eq!(
+                ensure_read_only(q),
+                Err(GuardError::MultipleStatements),
+                "numeric literal before dollar quote must not desync: {q}"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_string_multiline_quotecontinue_matches_duckdb() {
+        // Live check: DuckDB keeps escape-string mode across SQL multi-line
+        // `{quotecontinue}` separators.
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let s: String = conn
+            .query_row("SELECT E'a'\n'\\''", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s, "a'");
+
+        // Valid multi-line escape strings pass.
+        assert!(ensure_read_only("SELECT E'a'\n'\\'' FROM src").is_ok());
+        assert!(ensure_read_only("SELECT e'a' -- comment\r\n'b\\'' FROM src").is_ok());
+
+        // A statement break hidden behind `\'` in a continued `E'...'` segment
+        // must be caught as multiple statements.
+        for q in [
+            "SELECT E'a'\n'\\''; DROP TABLE t; --'",
+            "SELECT E'a' -- note\n'\\''; DROP TABLE t; --'",
+            "SELECT E'a'\r'\\''; DROP TABLE t; --'",
+            "SELECT e'a'\n'b'\r\n'\\''; DROP TABLE t; --'",
+            "SELECT E'a' \t\x0c -- c1\n -- c2\n '\\''; DROP TABLE t; --'",
+        ] {
+            assert_eq!(
+                ensure_read_only(q),
+                Err(GuardError::MultipleStatements),
+                "multi-line E'...' continuation bypass must be rejected: {q}"
+            );
+        }
+
+        // An unterminated continuation segment is rejected.
+        assert_eq!(
+            ensure_read_only("SELECT E'a'\n'unterminated"),
+            Err(GuardError::UnterminatedLiteral)
+        );
+    }
+
+    #[test]
+    fn empty_stored_bodies_and_table_ddl_are_checked() {
+        assert_eq!(ensure_view_body_read_only(""), Err(GuardError::Empty));
+        assert_eq!(
+            ensure_view_body_read_only("   -- comment only"),
+            Err(GuardError::Empty)
+        );
+        assert_eq!(
+            ensure_view_body_read_only("CREATE VIEW v AS   "),
+            Err(GuardError::Empty)
+        );
+        assert_eq!(ensure_macro_body_read_only(""), Err(GuardError::Empty));
+        assert_eq!(ensure_table_ddl_read_only(""), Err(GuardError::Empty));
+        assert_eq!(
+            ensure_table_ddl_read_only("CREATE TABLE t"),
+            Err(GuardError::Empty)
+        );
+
+        // Generated columns calling forbidden functions (plain, quoted, or via
+        // U&) are rejected.
+        assert_eq!(
+            ensure_table_ddl_read_only(
+                "CREATE TABLE t (a INT, b VARCHAR GENERATED ALWAYS AS (write_log('pwn', level := 'warn')) VIRTUAL);"
+            ),
+            Err(GuardError::Forbidden("write_log".into()))
+        );
+        assert_eq!(
+            ensure_table_ddl_read_only(
+                r#"CREATE TABLE t (a INT, b VARCHAR GENERATED ALWAYS AS ("write_log"('pwn')) VIRTUAL);"#
+            ),
+            Err(GuardError::Forbidden("write_log".into()))
+        );
+        assert_eq!(
+            ensure_table_ddl_read_only(
+                r#"CREATE TABLE t (a INT, b VARCHAR GENERATED ALWAYS AS (U&"\0077rite_log"('pwn')) VIRTUAL);"#
+            ),
+            Err(GuardError::Forbidden("U&".into()))
+        );
+
+        // Normal tables, safe generated columns, and a table named `query`
+        // still pass.
+        assert!(
+            ensure_table_ddl_read_only(
+                "CREATE TABLE query (a INT, copy INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL);"
+            )
+            .is_ok()
+        );
     }
 }

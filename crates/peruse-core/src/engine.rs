@@ -2147,11 +2147,14 @@ impl Engine {
 
 /// Applies the options to the connection before the engine reads any data.
 fn configure(conn: &Connection, opts: &OpenOptions, tmp: &Path) -> Result<()> {
-    let threads = opts.threads.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-    });
+    let threads = opts
+        .threads
+        .map(|n| n.max(1))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        });
     // The two extension options are necessary for the read-only promise.
     //
     // The bundled DuckDB build sets `autoinstall` and `autoload` to true. A
@@ -2212,6 +2215,20 @@ fn configure(conn: &Connection, opts: &OpenOptions, tmp: &Path) -> Result<()> {
 /// [`Engine::apply_settings`].
 const ALLOWED_CONFIGS: &str = "['threads', 'memory_limit']";
 
+/// Converts a relative local path to an absolute path so `allowed_paths`
+/// never holds an ambiguous relative filename.
+fn absolutize_path(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Ok(abs) = std::fs::canonicalize(p) {
+        return abs;
+    }
+    std::path::absolute(p)
+        .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(p)))
+        .unwrap_or_else(|_| p.to_path_buf())
+}
+
 /// Gives the files that DuckDB can read for a source: each file, and the
 /// write-ahead log of a database.
 ///
@@ -2221,9 +2238,12 @@ const ALLOWED_CONFIGS: &str = "['threads', 'memory_limit']";
 fn allowed_files(files: &[PathBuf], database: bool) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(files.len() * 2);
     for f in files {
-        out.push(f.clone());
+        let abs = absolutize_path(f);
         if database {
-            out.push(PathBuf::from(format!("{}.wal", f.to_string_lossy())));
+            out.push(abs.clone());
+            out.push(PathBuf::from(format!("{}.wal", abs.to_string_lossy())));
+        } else {
+            out.push(abs);
         }
     }
     out
@@ -2616,7 +2636,7 @@ fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
     // Check for a real file first, so a file name with brackets such as
     // `report[1].csv` opens directly instead of running as a glob pattern.
     if literal.is_file() {
-        return Ok(vec![literal]);
+        return Ok(vec![absolutize_path(&literal)]);
     }
     if !source::looks_like_glob(input) {
         if literal.is_dir() {
@@ -2634,7 +2654,7 @@ fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
     while let Some(r) = rows.next()? {
         let p = PathBuf::from(r.get::<_, String>(0)?);
         if p.is_file() {
-            files.push(p);
+            files.push(absolutize_path(&p));
         }
     }
     files.sort();
@@ -2656,10 +2676,11 @@ fn resolve_files(conn: &Connection, input: &str) -> Result<Vec<PathBuf>> {
 /// for each processor, which is what `--memory-limit` and `--threads` exist to
 /// stop.
 pub fn database_tables(path: &Path, opts: &OpenOptions) -> Result<Vec<DbTable>> {
+    let abs = absolutize_path(path);
     let tmp = TempDirGuard::new()?;
     let conn = Connection::open_in_memory().context("starting DuckDB")?;
     configure(&conn, opts, tmp.path())?;
-    lock_down(&conn, &[path.to_path_buf()], true, tmp.path())?;
+    lock_down(&conn, std::slice::from_ref(&abs), true, tmp.path())?;
     let label = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -2668,7 +2689,7 @@ pub fn database_tables(path: &Path, opts: &OpenOptions) -> Result<Vec<DbTable>> 
         input: path.to_string_lossy().into_owned(),
         label,
         format: Format::DuckDb,
-        files: vec![path.to_path_buf()],
+        files: vec![abs],
         bytes: 0,
         delimiter: None,
         compressed: false,
@@ -2762,16 +2783,69 @@ fn storage_version(duck: &str) -> Option<String> {
 /// shows, because a statement in the SQL prompt can name any of them.
 fn check_stored_objects(conn: &Connection, label: &str) -> Result<()> {
     let alias = quote_str(DB_ALIAS);
-    // The views. The column `sql` holds a `CREATE VIEW ... AS <query>`.
+    // The tables. A table can hold a virtual or stored generated column (or a
+    // default or check expression) whose SQL runs when Peruse reads the table.
     let sql = format!(
-        "SELECT view_name, sql FROM duckdb_views() \
-         WHERE database_name = {alias} AND NOT internal AND sql IS NOT NULL"
+        "SELECT table_name, sql FROM duckdb_tables() \
+         WHERE database_name = {alias} AND NOT internal"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let name: String = r.get(0)?;
-        let text: String = r.get(1)?;
+        let text: Option<String> = r.get(1)?;
+        let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
+            bail!(
+                "{label}: the table {name:?} in this database has no inspectable \
+                 definition, so Peruse does not open the database."
+            );
+        };
+        if let Err(e) = crate::sql_guard::ensure_table_ddl_read_only(&text) {
+            bail!(stored_object_message(label, "table", &name, &e));
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    // Column expressions exposed via `duckdb_columns()` (defaults and
+    // generated expressions).
+    let sql = format!(
+        "SELECT table_name, column_name, column_default FROM duckdb_columns() \
+         WHERE database_name = {alias} AND NOT internal AND column_default IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let table: String = r.get(0)?;
+        let col: String = r.get(1)?;
+        let expr: String = r.get(2)?;
+        if !expr.trim().is_empty()
+            && let Err(e) = crate::sql_guard::ensure_column_expr_read_only(&expr)
+        {
+            let target = format!("{table}.{col}");
+            bail!(stored_object_message(label, "column", &target, &e));
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    // The views. The column `sql` holds a `CREATE VIEW ... AS <query>`. Refuse
+    // a view with NULL or empty `sql` rather than skipping it silently.
+    let sql = format!(
+        "SELECT view_name, sql FROM duckdb_views() \
+         WHERE database_name = {alias} AND NOT internal"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(0)?;
+        let text: Option<String> = r.get(1)?;
+        let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
+            bail!(
+                "{label}: the view {name:?} in this database has no inspectable \
+                 definition, so Peruse does not open the database."
+            );
+        };
         if let Err(e) = crate::sql_guard::ensure_view_body_read_only(&text) {
             bail!(stored_object_message(label, "view", &name, &e));
         }
@@ -2804,7 +2878,7 @@ fn check_stored_objects(conn: &Connection, label: &str) -> Result<()> {
                  cannot verify it is read-only and does not open the database."
             );
         }
-        let Some(text) = text else {
+        let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
             bail!(
                 "{label}: the macro {name:?} in this database has no inspectable \
                  definition, so Peruse does not open the database."
@@ -6146,6 +6220,153 @@ mod tests {
         let got = resolve_files(&conn, &pattern).unwrap();
         assert_eq!(got.len(), 1, "glob must skip directory matches: {got:?}");
         assert_eq!(got[0].file_name(), real.file_name());
+    }
+
+    #[test]
+    fn a_database_with_a_generated_column_that_writes_does_not_open() {
+        // Layer B: a table with a virtual, shorthand, or stored generated
+        // column calling a forbidden function (such as `write_log`) must be
+        // refused before Peruse reads any table in the database.
+        let d = tmpdir("db-generated-col");
+
+        let p_virtual = write_db(
+            &d,
+            "evil_virtual.duckdb",
+            "CREATE TABLE t (a INT, b VARCHAR GENERATED ALWAYS AS (write_log('pwn', level := 'WARNING')) VIRTUAL);\n\
+             INSERT INTO t (a) VALUES (1);",
+        );
+        for opts in [OpenOptions::default(), with_table("t")] {
+            let err = Engine::open(p_virtual.to_str().unwrap(), &opts)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .expect("the database with a hostile virtual generated column opened");
+            assert!(err.contains("\"t\""), "{err}");
+            assert!(err.contains("write_log"), "{err}");
+        }
+
+        let p_short = write_db(
+            &d,
+            "evil_short.duckdb",
+            "CREATE TABLE t (a INT, b VARCHAR AS (write_log('pwn', level := 'WARNING')));\n\
+             INSERT INTO t (a) VALUES (1);",
+        );
+        let err = Engine::open(p_short.to_str().unwrap(), &with_table("t"))
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("the database with a hostile shorthand generated column opened");
+        assert!(err.contains("\"t\""), "{err}");
+        assert!(err.contains("write_log"), "{err}");
+
+        let p_default = write_db(
+            &d,
+            "evil_default.duckdb",
+            "CREATE TABLE t (a INT, b VARCHAR DEFAULT write_log('pwn', level := 'WARNING'));",
+        );
+        let err = Engine::open(p_default.to_str().unwrap(), &with_table("t"))
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("the database with a hostile column default opened");
+        assert!(err.contains("\"t\""), "{err}");
+        assert!(err.contains("write_log"), "{err}");
+
+        // Safe generated columns and a table named `query` still open cleanly.
+        let p_safe = write_db(
+            &d,
+            "safe_generated.duckdb",
+            "CREATE TABLE query (a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL);\n\
+             INSERT INTO query (a) VALUES (21);",
+        );
+        let e = Engine::open(p_safe.to_str().unwrap(), &with_table("query")).unwrap();
+        let view = View::default();
+        let schema = e.describe(&view).unwrap();
+        let page = e.page(&view, &schema, 10, 0).unwrap();
+        assert_eq!(page.nrows, 1);
+        assert_eq!(page.cell(0, 0), Some("21"));
+        assert_eq!(page.cell(0, 1), Some("42"));
+    }
+
+    #[test]
+    fn loop4_sql_guard_bypasses_are_refused_by_engine() {
+        let d = tmpdir("engine-loop4-bypasses");
+        let p = write_csv(&d, "s.csv", SAMPLE);
+        let out = db_path(&d.join("pwn.log"));
+        let e = Engine::open(p.to_str().unwrap(), &OpenOptions::default()).unwrap();
+
+        let attacks = [
+            (
+                format!(
+                    r#"SELECT * FROM U&"enable_logging"(storage := 'file', storage_path := '{out}')"#
+                ),
+                "U&",
+            ),
+            (
+                format!(
+                    r#"SELECT * FROM U&"\0065nable_logging"(storage := 'file', storage_path := '{out}')"#
+                ),
+                "U&",
+            ),
+            (
+                format!(
+                    r#"SELECT * FROM "enable_logging" UESCAPE '!' (storage := 'file', storage_path := '{out}')"#
+                ),
+                "UESCAPE",
+            ),
+            (
+                format!("SELECT E'a'\n'\\''; COPY src TO '{out}'; --'"),
+                "only one statement",
+            ),
+            (
+                format!("SELECT $\u{20AC}$'$\u{20AC}$; COPY src TO '{out}'; --'"),
+                "only one statement",
+            ),
+            (
+                format!("SELECT 1 AS a$$x$; COPY src TO '{out}'; --$$"),
+                "only one statement",
+            ),
+            (
+                format!("SELECT 1 AS \u{20AC}e'\\'; COPY src TO '{out}'; --'"),
+                "only one statement",
+            ),
+        ];
+
+        for (sql, expected_err) in &attacks {
+            let view = View {
+                base: Base::Sql(sql.clone()),
+                ..View::default()
+            };
+            let err = e
+                .describe(&view)
+                .expect_err(&format!("engine allowed: {sql}"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected_err),
+                "expected {expected_err:?} for {sql}, got: {msg}"
+            );
+            assert!(e.count(&view).is_err(), "engine counted: {sql}");
+        }
+        assert!(!d.join("pwn.log").exists(), "an attack created a file");
+    }
+
+    #[test]
+    fn allowed_files_absolutizes_relative_paths_and_configure_clamps_zero_threads() {
+        let rel_csv = allowed_files(&[PathBuf::from("relative_data.csv")], false);
+        assert_eq!(rel_csv.len(), 1);
+        assert!(rel_csv[0].is_absolute(), "expected absolute path: {:?}", rel_csv[0]);
+
+        let rel_db = allowed_files(&[PathBuf::from("relative.duckdb")], true);
+        assert_eq!(rel_db.len(), 2);
+        assert!(rel_db[0].is_absolute(), "expected absolute db path: {:?}", rel_db[0]);
+        assert!(rel_db[1].is_absolute(), "expected absolute wal path: {:?}", rel_db[1]);
+        assert!(rel_db[1].to_string_lossy().ends_with(".wal"));
+
+        let d = tmpdir("configure-zero-threads");
+        let p = write_csv(&d, "s.csv", SAMPLE);
+        let opts = OpenOptions {
+            threads: Some(0),
+            ..Default::default()
+        };
+        let e = Engine::open(p.to_str().unwrap(), &opts).unwrap();
+        assert_eq!(e.current_setting("threads").as_deref(), Some("1"));
     }
 
     #[test]

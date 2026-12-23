@@ -368,7 +368,7 @@ where
         return Ok(None);
     };
     let gb = match raw {
-        Raw::Number(n) => n.max(1) as u32,
+        Raw::Number(n) => n.clamp(1, i64::from(u32::MAX)) as u32,
         Raw::Text(s) => {
             let t = s.trim().to_ascii_uppercase();
             // The forms `GiB` and `GB` read the same way here: the number is a
@@ -391,7 +391,14 @@ where
                 .trim()
                 .parse()
                 .map_err(|_| D::Error::custom(format!("memory_limit: {s:?} is not a size")))?;
-            ((n * factor).round() as i64).max(1) as u32
+            if !n.is_finite() || n <= 0.0 {
+                return Err(D::Error::custom(format!("memory_limit: {s:?} is not a size")));
+            }
+            let scaled = n * factor;
+            if !scaled.is_finite() {
+                return Err(D::Error::custom(format!("memory_limit: {s:?} is not a size")));
+            }
+            (scaled.round() as i64).clamp(1, i64::from(u32::MAX)) as u32
         }
     };
     Ok(Some(gb))
@@ -809,6 +816,34 @@ remote_cache_max_gb = 2",
         let back: Config = toml::from_str(&text).unwrap_or_else(|e| panic!("{e}:\n{text}"));
         assert_eq!(back.theme, cfg.theme);
         assert_eq!(back.recent, cfg.recent);
+    }
+
+    #[test]
+    fn memory_limit_clamps_large_numbers_and_rejects_bad_text() {
+        // Values above u32::MAX must clamp instead of wrapping to 0.
+        let huge: Config = toml::from_str("memory_limit = 4294967296").unwrap();
+        assert_eq!(huge.memory_limit_gb, Some(u32::MAX));
+        let zero: Config = toml::from_str("memory_limit = 0").unwrap();
+        assert_eq!(zero.memory_limit_gb, Some(1));
+        let neg: Config = toml::from_str("memory_limit = -5").unwrap();
+        assert_eq!(neg.memory_limit_gb, Some(1));
+        let huge_text: Config = toml::from_str("memory_limit = \"10000000000GB\"").unwrap();
+        assert_eq!(huge_text.memory_limit_gb, Some(u32::MAX));
+
+        // Non-finite or non-positive text sizes are refused.
+        for bad in [
+            "memory_limit = \"NaN\"",
+            "memory_limit = \"inf\"",
+            "memory_limit = \"-inf\"",
+            "memory_limit = \"0GB\"",
+            "memory_limit = \"-5GB\"",
+            "memory_limit = \"1e308TB\"",
+        ] {
+            assert!(
+                toml::from_str::<Config>(bad).is_err(),
+                "should reject: {bad}"
+            );
+        }
     }
 
     #[test]

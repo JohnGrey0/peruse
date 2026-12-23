@@ -27,8 +27,8 @@ and `read_json_auto`, which read but cannot write.
 After the engine finds the files that the user opens, the function `lock_down`
 locks the connection. It sets, in this order:
 
-1. `allowed_paths`: the files that the user opened, and the write-ahead log of
-   a database.
+1. `allowed_paths`: the absolute paths of the files that the user opened, and
+   the write-ahead log of a database.
 2. `allowed_directories`: the temporary directory of this engine, where DuckDB
    writes the pages of a large sort.
 3. `allowed_configs`: `threads` and `memory_limit`, so the settings page still
@@ -120,16 +120,22 @@ This step must come first. Without it, a column with the true name `"update"`
 or a value `'drop table'` would look like a statement that writes.
 
 The clean-up must agree with the scanner of DuckDB, or a `;` could hide from the
-guard but not from DuckDB. Two rules make it agree:
+guard but not from DuckDB. Four rules make it agree:
 
-- In an escape string `E'…'`, a backslash hides the next character. The value
-  `E'\''` holds one quotation mark, and the `\'` does not end the value. A
-  letter `E` or `e` is a string prefix only when no identifier character comes
-  in front of it, so the identifier `codeE` is not a prefix.
-- A `$` starts a dollar value only when no identifier character comes in front
-  of it, and the tag follows the rules of an identifier. A `$` after an
-  identifier, or a parameter such as `$1`, is an ordinary character. DuckDB
-  reads it the same way.
+- Unquoted identifiers are scanned as whole tokens using DuckDB's exact flex
+  `scan.l` character classes (`ident_start` and `ident_cont`, including `$` and
+  all non-ASCII bytes). A `$` inside an identifier (such as `a$$x$`) never
+  starts a dollar quotation, and a non-ASCII prefix before `e'…'` is one
+  identifier rather than an escape string.
+- In an escape string `E'…'`, a backslash hides the next character, and SQL
+  multi-line string continuations (whitespace and `--` line comments containing
+  a newline, followed by `'`) keep escape-string mode active.
+- Unicode-escaped identifiers and strings (`U&"…"` and `U&'…'`) fail closed in
+  the scrubber, and `UESCAPE` is forbidden anywhere, so Unicode escapes cannot
+  disguise a forbidden function call or separate a function name from `(`.
+- Dollar-quoted tags follow DuckDB's flex `dolq_start` and `dolq_cont` classes
+  (including non-ASCII symbols), while numeric literals and parameters such as
+  `$1` keep their exact token boundaries.
 
 The function also counts the statements. A semicolon separates two statements
 only when text is on both sides of it. One semicolon at the end is therefore
@@ -151,7 +157,7 @@ The statement must hold none of these words, at any position:
 `TRUNCATE`, `ATTACH`, `DETACH`, `COPY`, `EXPORT`, `IMPORT`, `INSTALL`, `LOAD`,
 `VACUUM`, `CHECKPOINT`, `CALL`, `SET`, `RESET`, `PRAGMA`, `BEGIN`, `COMMIT`,
 `ROLLBACK`, `TRANSACTION`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `GRANT`,
-`REVOKE`, `USE`
+`REVOKE`, `USE`, `UESCAPE`
 
 A test of the first word alone is not sufficient. These two statements start
 with an allowed word, but both of them write:
@@ -186,27 +192,34 @@ list that the guard refuses, or a list of functions that a review found safe. A
 new function is then a review item, and not a silent hole. A pragma reaches the
 engine only through `PRAGMA` or `CALL`, which step 5 refuses already.
 
-## Layer B: a stored view or a stored macro
+## Layer B: stored tables, views, and macros
 
-A DuckDB database file can hold a view whose query, or a macro whose body, calls
-a function that writes a file. DuckDB runs that SQL when Peruse reads the
-object, and the SQL does not come from the user, so step 4 and step 5 do not
-see it.
+A DuckDB database file can hold a table with a generated column, a view whose
+query, or a macro whose body calls a function that writes a file. DuckDB runs
+that SQL when Peruse reads the object, and the SQL does not come from the user,
+so step 4 and step 5 do not see it.
 
-Before Peruse reads any view or macro of a database, the function
-`check_stored_objects` reads the stored SQL from `duckdb_views()` and inspects
-user-defined macros in `duckdb_functions()`. A view body is a
-`CREATE VIEW … AS <query>`, so the guard drops the part up to the first `AS`
-and checks the query. Because DuckDB's `duckdb_functions()` catalog does not
+Before Peruse reads any table, view, or macro of a database, the function
+`check_stored_objects` reads the stored DDL from `duckdb_tables()` (and any
+`column_default` expressions in `duckdb_columns()`), the stored SQL from
+`duckdb_views()`, and user-defined macros in `duckdb_functions()`. A table,
+view, or macro whose stored SQL is `NULL` or empty is refused rather than
+skipped. A view body is a `CREATE VIEW … AS <query>`, so the guard drops the
+part up to the first `AS`, rejects empty bodies, and checks the query. Table
+definitions are checked past the opening `(` of the column list so virtual or
+stored generated columns, defaults, and checks cannot call a forbidden function
+(such as `write_log`). Because DuckDB's `duckdb_functions()` catalog does not
 expose macro `default_parameters`, Peruse refuses databases containing
-user-defined macros or table macros that accept parameters (`len(parameters) > 0`),
-while inspecting 0-parameter macros through `ensure_macro_body_read_only`. A
-database with a view or macro that fails these checks does not open, and the
-message names the object. The tests
-`a_database_with_a_view_that_writes_does_not_open` and
+user-defined macros or table macros that accept parameters
+(`len(parameters) > 0`), while inspecting 0-parameter macros through
+`ensure_macro_body_read_only`. A database with a table, view, or macro that
+fails these checks does not open, and the message names the object. The tests
+`a_database_with_a_view_that_writes_does_not_open`,
+`a_database_with_a_generated_column_that_writes_does_not_open`, and
 `a_database_with_a_parameterized_or_default_param_macro_does_not_open` prove
-it, and `a_database_with_a_normal_view_still_opens` proves that an ordinary
-view and a 0-parameter read-only macro still open.
+it, and `a_database_with_a_normal_view_still_opens` proves that ordinary
+tables, safe generated columns, ordinary views, and 0-parameter read-only
+macros still open.
 
 ## Layer D: the read-only handle on Windows
 
